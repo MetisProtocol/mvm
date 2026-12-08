@@ -693,7 +693,12 @@ export class TransactionBatchSubmitterInbox {
         queueIndex: null,
       }
       if (batchElementTx.isSequencerTx) {
-        batchElementTx.rawTransaction = l2Tx.rawTransaction
+        // For missing Metis metadata, ethers verifies the reconstructed
+        // signed transaction against the RPC hash and sender.
+        batchElementTx.rawTransaction =
+          l2Tx.rawTransaction && l2Tx.rawTransaction !== '0x'
+            ? l2Tx.rawTransaction
+            : ethers.Transaction.from(l2Tx).serialized
         if (!l2Tx.seqR) {
           batchElementTx.seqSign = ''
         } else {
