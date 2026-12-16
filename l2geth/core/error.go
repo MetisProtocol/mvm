@@ -36,8 +36,14 @@ var (
 	// ErrNoGenesis is returned when there is no Genesis Block.
 	ErrNoGenesis = errors.New("genesis not found in chain")
 
+	// ErrEmptyBlock indicates that a rollup block contains no transactions.
+	ErrEmptyBlock = errors.New("empty block")
+
 	// ErrNoSeqSetAddress is returned when SeqSet contract not set
 	ErrNoSeqSetAddress = errors.New("seqset contract not set")
+
+	// ErrInvalidRecommitSender indicates that the transaction was not signed by the SeqSet MPC.
+	ErrInvalidRecommitSender = errors.New("invalid recommit sender")
 
 	// ErrIncorrectSequencer is returned if transaction with incorrect sequencer sign
 	ErrIncorrectSequencer = errors.New("incorrect sequencer")

@@ -12,6 +12,7 @@ import (
 
 	"github.com/MetisProtocol/mvm/l2geth/common"
 	"github.com/MetisProtocol/mvm/l2geth/common/hexutil"
+	"github.com/MetisProtocol/mvm/l2geth/core"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 )
@@ -400,6 +401,39 @@ func (c *Client) GetHighestSynced() (uint64, error) {
 	return resp.BlockNumber, nil
 }
 
+// ValidateEnqueues checks included L1 messages against the indexed DTL records.
+// Historical P2P blocks only checked the first transaction's hash.
+func ValidateEnqueues(txs types.Transactions, client RollupClient, checkSender bool) error {
+	for _, tx := range txs {
+		if tx.QueueOrigin() != types.QueueOriginL1ToL2 {
+			continue
+		}
+		index := tx.GetMeta().QueueIndex
+		if index == nil {
+			return errors.New("invalid queue: missing enqueue index")
+		}
+		record, err := client.GetEnqueue(*index)
+		if err != nil {
+			return fmt.Errorf("get enqueue %d: %w", *index, err)
+		}
+		if record == nil {
+			return fmt.Errorf("missing enqueue %d", *index)
+		}
+		if record.Hash() != tx.Hash() {
+			return fmt.Errorf("incorrect queue %d: got hash %v, want %v", *index, tx.Hash(), record.Hash())
+		}
+		if checkSender {
+			// Hash excludes the L1 sender used during execution. The timestamp
+			// can be the L2 block time, so it need not match the enqueue time.
+			sender, origin := tx.L1MessageSender(), record.L1MessageSender()
+			if sender == nil || origin == nil || *sender == (common.Address{}) || *sender != *origin {
+				return fmt.Errorf("incorrect L1 message sender for enqueue %d: got %v, want %v", *index, sender, origin)
+			}
+		}
+	}
+	return nil
+}
+
 // GetEnqueue fetches an `enqueue` transaction by queue index
 func (c *Client) GetEnqueue(index uint64) (*types.Transaction, error) {
 	str := strconv.FormatUint(index, 10)
@@ -566,8 +600,11 @@ func (c *Client) GetLatestTransactionBatchIndex() (*uint64, error) {
 
 // BatchedBlockToBlock converts a block into a types.Block
 func BatchedBlockToBlock(res *Block, signerChain *types.EIP155Signer) (*types.Block, error) {
-	if res == nil || len(res.Transactions) == 0 {
+	if res == nil {
 		return nil, errElementNotFound
+	}
+	if len(res.Transactions) == 0 {
+		return nil, core.ErrEmptyBlock
 	}
 	header := &types.Header{
 		Time:   res.Timestamp,

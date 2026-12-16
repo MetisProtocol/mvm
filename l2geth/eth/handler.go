@@ -210,7 +210,7 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		currentSelfSeq := manager.syncService.IsSelfSeqAddress(currentEpoch.Signer)
 		for _, block := range blocks {
 			if block.Transactions().Len() == 0 {
-				continue
+				return core.ErrEmptyBlock
 			}
 			blockNumber := block.NumberU64()
 			// check seqset range
@@ -250,7 +250,10 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 			if err := validateBlockEnqueues(config, block, false, syncService.RollupClient()); err != nil {
 				return err
 			}
-			return validateBlockSignatures(config, block, syncService.RollupAdapter(), false)
+			if err := validateBlockSignatures(config, block, syncService.RollupAdapter(), false); err != nil {
+				return err
+			}
+			return manager.validateFastSyncRecommit(block)
 		})
 	}
 
@@ -304,10 +307,39 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 	return manager, nil
 }
 
-// Receipt imports have no parent state for epoch lookup. Check signature
-// consistency and the pre-respan restriction before accepting their bodies.
+// Receipt imports skip processSeqSetBlock. A standalone recommit needs
+// the MPC from this specific parent, which fast sync may not have downloaded.
+func (pm *ProtocolManager) validateFastSyncRecommit(block *types.Block) error {
+	config := pm.blockchain.Config()
+	txs := block.Transactions()
+	if !config.IsRollupTxValidationEnabled(block.NumberU64()) {
+		return nil
+	}
+	if _, ok := core.StandaloneRecommit(txs, config.MetisSeqSetContract()); !ok {
+		return nil
+	}
+	parent := pm.blockchain.GetHeader(block.ParentHash(), block.NumberU64()-1)
+	if parent == nil {
+		return fmt.Errorf("missing parent header for recommit at block %d", block.NumberU64())
+	}
+	statedb, err := pm.blockchain.StateAt(parent.Root)
+	if err == nil {
+		err = pm.blockchain.ValidateRecommitSender(statedb, txs[0])
+		if statedb.Error() == nil {
+			return err
+		}
+	}
+	// Abort before writing receipts. The next sync cycle will execute blocks
+	// from the full head and validate the recommit against its parent state.
+	atomic.StoreUint32(&pm.fastSync, 0)
+	return fmt.Errorf("recommit at block %d requires parent state, switching to full sync: %w", block.NumberU64(), err)
+}
+
 func validateBlockSignatures(config *params.ChainConfig, block *types.Block, adapter rollup.RollupAdapter, checkLegacyFirst bool) error {
 	txs := block.Transactions()
+	if len(txs) == 0 {
+		return core.ErrEmptyBlock
+	}
 	height := block.NumberU64()
 	var signer common.Address
 	if config.IsRollupTxValidationEnabled(height) {
@@ -316,8 +348,16 @@ func validateBlockSignatures(config *params.ChainConfig, block *types.Block, ada
 			return err
 		}
 		signer = *addr
+		if incoming, ok := core.StandaloneRecommit(txs, config.MetisSeqSetContract()); ok {
+			if signer != incoming {
+				return core.ErrIncorrectSequencer
+			}
+			if _, err := types.Sender(types.NewEIP155Signer(config.ChainID), txs[0]); err != nil {
+				return core.ErrInvalidRecommitSender
+			}
+		}
 	} else {
-		if !checkLegacyFirst || len(txs) == 0 || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
+		if !checkLegacyFirst || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
 			return nil
 		}
 		var err error
@@ -334,32 +374,14 @@ func validateBlockSignatures(config *params.ChainConfig, block *types.Block, ada
 
 func validateBlockEnqueues(config *params.ChainConfig, block *types.Block, checkLegacyFirst bool, client rollup.RollupClient) error {
 	txs := block.Transactions()
-	if !config.IsRollupTxValidationEnabled(block.NumberU64()) {
+	checkAll := config.IsRollupTxValidationEnabled(block.NumberU64())
+	if !checkAll {
 		if !checkLegacyFirst || len(txs) == 0 {
 			return nil
 		}
 		txs = txs[:1]
 	}
-	for _, tx := range txs {
-		if tx.QueueOrigin() != types.QueueOriginL1ToL2 {
-			continue
-		}
-		queueIndex := tx.GetMeta().QueueIndex
-		if queueIndex == nil {
-			return errors.New("handler blocksBeforeInsert invalid queue")
-		}
-		txEnqueue, err := client.GetEnqueue(*queueIndex)
-		if err != nil {
-			log.Error("handler blocksBeforeInsert get enqueue", "err", err)
-			return err
-		}
-		if txEnqueue.Hash() != tx.Hash() {
-			err := fmt.Errorf("handler blocksBeforeInsert incorrect queue, incoming hash %v, queue hash %v", tx.Hash().Hex(), txEnqueue.Hash().Hex())
-			log.Error(err.Error())
-			return err
-		}
-	}
-	return nil
+	return rollup.ValidateEnqueues(txs, client, checkAll)
 }
 
 func (pm *ProtocolManager) makeProtocol(version uint) p2p.Protocol {

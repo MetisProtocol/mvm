@@ -13,6 +13,8 @@ import (
 )
 
 const (
+	// MetisSequencerSet.mpcAddress precedes epochs (103) and currentEpochId (104).
+	seqsetMPCSlot         = 102
 	seqsetRecommitMethod  = ("2c91c679")               // RecommitEpoch is a paid mutator transaction binding the contract method 0x2c91c679, when input data does not has prefix 0x
 	seqsetRecommitDataLen = 4 + 32 + 32 + 32 + 32 + 32 // uint256 oldEpochId,uint256 newEpochId, uint256 startBlock,uint256 endBlock, address newSigner
 )
@@ -75,6 +77,9 @@ func recoverSeqAddress(tx *types.Transaction, strict bool) (common.Address, erro
 // RecoverBlockSequencer verifies that every non-enqueue transaction is
 // signed by the same sequencer. Enqueue-only blocks have no signer.
 func RecoverBlockSequencer(txs types.Transactions) (*common.Address, error) {
+	if len(txs) == 0 {
+		return nil, ErrEmptyBlock
+	}
 	var signer *common.Address
 	for i, tx := range txs {
 		if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
@@ -93,6 +98,34 @@ func RecoverBlockSequencer(txs types.Transactions) (*common.Address, error) {
 	return signer, nil
 }
 
+// StandaloneRecommit returns the incoming signer only for a single
+// non-enqueue call to the configured SeqSet contract.
+func StandaloneRecommit(txs types.Transactions, seqset common.Address) (common.Address, bool) {
+	if len(txs) != 1 || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 || seqset == (common.Address{}) {
+		return common.Address{}, false
+	}
+	if to := txs[0].To(); to == nil || *to != seqset {
+		return common.Address{}, false
+	}
+	ok, incoming, _, _ := DecodeReCommitData(txs[0].Data())
+	return incoming, ok
+}
+
+// ValidateRecommitSender checks the transaction signature against the MPC
+// authorized by the parent state, independently of the sequencer signature.
+func (bc *BlockChain) ValidateRecommitSender(parentState *state.StateDB, tx *types.Transaction) error {
+	word := parentState.GetState(bc.Config().MetisSeqSetContract(), common.BigToHash(big.NewInt(seqsetMPCSlot)))
+	if err := parentState.Error(); err != nil {
+		return fmt.Errorf("read SeqSet MPC: %w", err)
+	}
+	mpc := common.BytesToAddress(word.Bytes())
+	sender, err := types.Sender(types.NewEIP155Signer(bc.Config().ChainID), tx)
+	if err != nil || mpc == (common.Address{}) || sender != mpc {
+		return ErrInvalidRecommitSender
+	}
+	return nil
+}
+
 func processSeqSetBlock(bc *BlockChain, statedb *state.StateDB, block *types.Block, parent *types.Header) error {
 	currentBN := new(big.Int).Add(big.NewInt(1), parent.Number)
 	if !bc.Config().IsSeqSetPeerEnabled(currentBN) {
@@ -105,11 +138,15 @@ func processSeqSetBlock(bc *BlockChain, statedb *state.StateDB, block *types.Blo
 	}
 
 	txs := block.Transactions()
+	if len(txs) == 0 {
+		return ErrEmptyBlock
+	}
 	if len(txs) == 1 && txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
 		return nil
 	}
 	var recoverSigner common.Address
-	if bc.Config().IsRollupTxValidationEnabled(currentBN.Uint64()) {
+	rollupValidationEnabled := bc.Config().IsRollupTxValidationEnabled(currentBN.Uint64())
+	if rollupValidationEnabled {
 		signer, err := RecoverBlockSequencer(txs)
 		if err != nil || signer == nil {
 			return err
@@ -123,14 +160,16 @@ func processSeqSetBlock(bc *BlockChain, statedb *state.StateDB, block *types.Blo
 		}
 	}
 
-	// A standalone recommit is signed by the incoming sequencer.
-	if len(txs) == 1 && txs[0].To() != nil && *txs[0].To() == seqsetAddr {
-		if recommit, newSequencer, _, _ := DecodeReCommitData(txs[0].Data()); recommit {
-			if newSequencer != recoverSigner {
-				return ErrIncorrectSequencer
+	if incoming, ok := StandaloneRecommit(txs, seqsetAddr); ok {
+		if rollupValidationEnabled {
+			if err := bc.ValidateRecommitSender(statedb, txs[0]); err != nil {
+				return err
 			}
-			return nil
 		}
+		if incoming != recoverSigner {
+			return ErrIncorrectSequencer
+		}
+		return nil
 	}
 
 	// get currentEpochId, slot index is 104

@@ -976,6 +976,9 @@ func (s *SyncService) SetLatestBatchIndex(index *uint64) {
 func (s *SyncService) verifyBlockSequencer(config *params.ChainConfig, block *types.Block) error {
 	height := block.NumberU64()
 	txs := block.Transactions()
+	if len(txs) == 0 {
+		return core.ErrEmptyBlock
+	}
 	tx := txs[0]
 	lookup := tx
 	var signer *common.Address
@@ -995,8 +998,11 @@ func (s *SyncService) verifyBlockSequencer(config *params.ChainConfig, block *ty
 		lookup = tx
 		// Only a standalone recommit may select the incoming sequencer.
 		// A nil transaction requests the ordinary epoch signer.
-		if to := tx.To(); len(txs) > 1 && to != nil && *to == config.MetisSeqSetContract() {
-			if recommit, _, _, _ := core.DecodeReCommitData(tx.Data()); recommit {
+		if to := tx.To(); signer != nil && to != nil && *to == config.MetisSeqSetContract() {
+			if recommit, incoming, start, _ := core.DecodeReCommitData(tx.Data()); recommit {
+				if len(txs) == 1 {
+					return s.verifyRecommit(tx, height, *signer, incoming, start)
+				}
 				lookup = nil
 			}
 		}
@@ -1018,10 +1024,42 @@ func (s *SyncService) verifyBlockSequencer(config *params.ChainConfig, block *ty
 	return err
 }
 
+// DTL block headers lack a parent hash. applyBlock only imports the next
+// height, so resolve the canonical parent locally instead of querying latest.
+func (s *SyncService) verifyRecommit(tx *types.Transaction, height uint64, signer, incoming common.Address, start *big.Int) error {
+	parent := s.bc.GetHeaderByNumber(height - 1)
+	if parent == nil {
+		return fmt.Errorf("missing parent for recommit at block %d", height)
+	}
+	parentState, err := s.bc.StateAt(parent.Root)
+	if err != nil {
+		return fmt.Errorf("load recommit parent state: %w", err)
+	}
+	if err := s.bc.ValidateRecommitSender(parentState, tx); err != nil {
+		return err
+	}
+	if signer != incoming {
+		return core.ErrIncorrectSequencer
+	}
+	if seqModel, enabled := s.GetSeqAndMpcStatus(); seqModel && enabled {
+		if !s.IsSelfSeqAddress(incoming) {
+			return errors.New("current sequencer incorrect")
+		}
+		if height >= s.seqAdapter.GetSeqValidHeight() && s.seqAdapter.IsNotNextRespanSequencer(s.SeqAddress, height) {
+			return errors.New("pre-respan to other sequencer")
+		}
+	}
+	s.seqAdapter.CacheRespanStart(start)
+	return nil
+}
+
 // applyBlock is a higher level API for applying a block
 func (s *SyncService) applyBlock(block *types.Block) error {
-	if block == nil || len(block.Transactions()) == 0 {
+	if block == nil {
 		return nil
+	}
+	if len(block.Transactions()) == 0 {
+		return core.ErrEmptyBlock
 	}
 	s.applyLock.Lock()
 	defer s.applyLock.Unlock()
@@ -1050,6 +1088,11 @@ func (s *SyncService) applyBlock(block *types.Block) error {
 		return nil
 	}
 
+	if s.bc.Config().IsRollupTxValidationEnabled(block.NumberU64()) {
+		if err := ValidateEnqueues(txs, s.client, true); err != nil {
+			return err
+		}
+	}
 	if err := s.verifyBlockSequencer(s.bc.Config(), block); err != nil {
 		return err
 	}

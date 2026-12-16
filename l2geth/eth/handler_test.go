@@ -717,11 +717,14 @@ func (c *enqueueTestClient) GetEnqueue(index uint64) (*types.Transaction, error)
 func TestValidateBlockEnqueues(t *testing.T) {
 	enqueue := func(index uint64) *types.Transaction {
 		tx := types.NewTransaction(index, common.Address{}, nil, 21000, nil, nil)
-		tx.SetTransactionMeta(&types.TransactionMeta{QueueOrigin: types.QueueOriginL1ToL2, QueueIndex: &index})
+		sender := common.HexToAddress("0x1234")
+		tx.SetTransactionMeta(&types.TransactionMeta{QueueOrigin: types.QueueOriginL1ToL2, QueueIndex: &index, L1MessageSender: &sender})
 		return tx
 	}
 	seq := types.NewTransaction(0, common.Address{}, nil, 21000, nil, nil)
 	first, second := enqueue(1), enqueue(2)
+	wrongSender := enqueue(2)
+	wrongSender.GetMeta().L1MessageSender = &common.Address{}
 	invalid := enqueue(3)
 	invalid.GetMeta().QueueIndex = nil
 	mixed := types.Transactions{first, seq, second}
@@ -741,6 +744,7 @@ func TestValidateBlockEnqueues(t *testing.T) {
 		{"all enqueues", 1088, 23530029, true, mixed, []uint64{1, 2}, ""},
 		{"sequencer first", 1088, 23530029, true, types.Transactions{seq, first, second}, []uint64{1, 2}, ""},
 		{"sequencer checks disabled", 1088, 23530029, false, mixed, []uint64{1, 2}, ""},
+		{"later sender mismatch", 1088, 23530029, true, types.Transactions{first, seq, wrongSender}, []uint64{1, 2}, "L1 message sender"},
 		{"missing index", 1088, 23530029, true, types.Transactions{first, invalid}, []uint64{1}, "invalid queue"},
 		{"lookup error", 1088, 23530029, true, types.Transactions{first, enqueue(4)}, []uint64{1, 4}, "missing enqueue 4"},
 		{"hash mismatch", 1088, 23530029, true, types.Transactions{first, enqueue(5)}, []uint64{1, 5}, "incorrect queue"},
@@ -754,6 +758,56 @@ func TestValidateBlockEnqueues(t *testing.T) {
 			}
 			if !slices.Equal(client.calls, tc.want) {
 				t.Fatalf("GetEnqueue calls = %v, want %v", client.calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestValidateBlockEnqueueSender(t *testing.T) {
+	messenger := common.HexToAddress("0x1234")
+	other := common.HexToAddress("0x5678")
+	zero := common.Address{}
+	const blockTime = 200
+	enqueue := func(sender *common.Address, timestamp uint64) *types.Transaction {
+		index := uint64(42)
+		tx := types.NewTransaction(index, common.HexToAddress("0x4200"), nil, 100000, nil, []byte{1, 2})
+		tx.SetTransactionMeta(&types.TransactionMeta{
+			QueueOrigin: types.QueueOriginL1ToL2, QueueIndex: &index,
+			L1MessageSender: sender, L1Timestamp: timestamp,
+		})
+		return tx
+	}
+	for _, tc := range []struct {
+		name             string
+		chain, height    int64
+		checkFirst       bool
+		incoming, origin *common.Address
+		reject           bool
+	}{
+		{"historical zero sender", 1088, 23529901, true, &zero, &messenger, false},
+		{"mainnet boundary", 1088, 23530028, true, &other, &messenger, false},
+		{"sepolia boundary", 59902, 14095704, true, &zero, &messenger, false},
+		{"L2 block time differs from L1 enqueue time", 1088, 23530029, true, &messenger, &messenger, false},
+		{"zero sender", 1088, 23530029, true, &zero, &messenger, true},
+		{"different sender", 1088, 23530029, true, &other, &messenger, true},
+		{"missing sender", 1088, 23530029, true, nil, &messenger, true},
+		{"missing origin", 1088, 23530029, true, &messenger, nil, true},
+		{"both zero", 1088, 23530029, true, &zero, &zero, true},
+		{"fast sync", 59902, 14095705, false, &zero, &messenger, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			incoming, canonical := enqueue(tc.incoming, blockTime), enqueue(tc.origin, 100)
+			if incoming.Hash() != canonical.Hash() {
+				t.Fatal("expected equal hashes despite different metadata")
+			}
+			client := &enqueueTestClient{txs: map[uint64]*types.Transaction{42: canonical}}
+			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tc.height), Time: blockTime}).WithBody(types.Transactions{incoming}, nil)
+			err := validateBlockEnqueues(&params.ChainConfig{ChainID: big.NewInt(tc.chain)}, block, tc.checkFirst, client)
+			if (err != nil) != tc.reject || err != nil && !strings.Contains(err.Error(), "L1 message sender") {
+				t.Fatalf("got %v, want sender rejection %v", err, tc.reject)
+			}
+			if !slices.Equal(client.calls, []uint64{42}) {
+				t.Fatalf("unexpected enqueue lookups %v", client.calls)
 			}
 		})
 	}
@@ -797,5 +851,88 @@ func TestValidateBlockSignatures(t *testing.T) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestValidateBlockSignaturesRejectsEmptyBlock(t *testing.T) {
+	config := &params.ChainConfig{ChainID: big.NewInt(59902)}
+	for _, height := range []int64{14_095_704, 14_095_705} {
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(height)})
+		for _, checkFirst := range []bool{true, false} {
+			if err := validateBlockSignatures(config, block, nil, checkFirst); err != core.ErrEmptyBlock {
+				t.Fatalf("height %d checkFirst %v: got %v, want ErrEmptyBlock", height, checkFirst, err)
+			}
+		}
+	}
+}
+
+func TestFastSyncRecommit(t *testing.T) {
+	config := &params.ChainConfig{ChainID: big.NewInt(59902)}
+	const fork = 14_095_705
+	mpc, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seq, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := rawdb.NewMemoryDatabase()
+	genesis := (&core.Genesis{Config: config, Difficulty: big.NewInt(1), Alloc: core.GenesisAlloc{
+		config.MetisSeqSetContract(): {Balance: big.NewInt(1), Storage: map[common.Hash]common.Hash{
+			common.BigToHash(big.NewInt(102)): common.BytesToHash(crypto.PubkeyToAddress(mpc.PublicKey).Bytes()),
+		}},
+	}}).MustCommit(db)
+	bc, err := core.NewBlockChain(db, nil, config, ethash.NewFaker(), vm.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bc.Stop()
+	pm := &ProtocolManager{blockchain: bc, fastSync: 1}
+	parent := genesis.Header()
+	parent.Number = big.NewInt(fork - 1)
+	rawdb.WriteHeader(db, parent)
+	data := make([]byte, 4+5*32)
+	copy(data, common.FromHex("2c91c679"))
+	copy(data[len(data)-20:], crypto.PubkeyToAddress(seq.PublicKey).Bytes())
+	call := types.NewTransaction(1, config.MetisSeqSetContract(), nil, 300000, nil, data)
+	signer := types.NewEIP155Signer(config.ChainID)
+	valid, err := types.SignTx(call, signer, mpc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := types.SignTx(call, signer, seq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(tx *types.Transaction, height int64) error {
+		t.Helper()
+		sig, err := crypto.Sign(tx.Hash().Bytes(), seq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx.SetSeqSign(&types.SeqSign{R: new(big.Int).SetBytes(sig[:32]), S: new(big.Int).SetBytes(sig[32:64]), V: new(big.Int).SetBytes(sig[64:])})
+		block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(height), ParentHash: parent.Hash()}).WithBody(types.Transactions{tx}, nil)
+		if err := validateBlockSignatures(config, block, nil, false); err != nil {
+			return err
+		}
+		return pm.validateFastSyncRecommit(block)
+	}
+	if err := check(call, fork-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(call, fork); err != core.ErrInvalidRecommitSender {
+		t.Fatalf("missing sender: %v", err)
+	}
+	if err := check(other, fork); err != core.ErrInvalidRecommitSender {
+		t.Fatalf("non-MPC: %v", err)
+	}
+	if err := check(valid, fork); err != nil || pm.fastSync != 1 {
+		t.Fatalf("valid recommit: %v, fastSync %d", err, pm.fastSync)
+	}
+	parent.Root = common.HexToHash("0x1234")
+	rawdb.WriteHeader(db, parent)
+	if err := check(valid, fork); err == nil || !strings.Contains(err.Error(), "switching to full sync") || pm.fastSync != 0 {
+		t.Fatalf("missing state: %v, fastSync %d", err, pm.fastSync)
 	}
 }
