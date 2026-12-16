@@ -38,20 +38,17 @@ var (
 	testGenesis = core.GenesisBlockForTesting(testDB, testAddress, big.NewInt(1000000000))
 )
 
-// The common prefix of all test chains:
-var testChainBase = newTestChain(blockCacheItems+200, testGenesis)
-
-// Different forks on top of the base chain:
-var testChainForkLightA, testChainForkLightB, testChainForkHeavy *testChain
-
-func init() {
+// Build the fork fixture only for tests that need a generated chain.
+func newTestChainForks() (base, lightA, lightB, heavy *testChain) {
+	base = newTestChain(blockCacheItems+200, testGenesis)
 	var forkLen = int(maxForkAncestry + 50)
 	var wg sync.WaitGroup
 	wg.Add(3)
-	go func() { testChainForkLightA = testChainBase.makeFork(forkLen, false, 1); wg.Done() }()
-	go func() { testChainForkLightB = testChainBase.makeFork(forkLen, false, 2); wg.Done() }()
-	go func() { testChainForkHeavy = testChainBase.makeFork(forkLen, true, 3); wg.Done() }()
+	go func() { lightA = base.makeFork(forkLen, false, 1); wg.Done() }()
+	go func() { lightB = base.makeFork(forkLen, false, 2); wg.Done() }()
+	go func() { heavy = base.makeFork(forkLen, true, 3); wg.Done() }()
 	wg.Wait()
+	return base, lightA, lightB, heavy
 }
 
 type testChain struct {

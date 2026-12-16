@@ -21,6 +21,8 @@ import (
 	"math"
 	"math/big"
 	"math/rand"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +37,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/p2p"
 	"github.com/MetisProtocol/mvm/l2geth/params"
+	"github.com/MetisProtocol/mvm/l2geth/rollup"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
@@ -694,5 +697,64 @@ func TestBroadcastMalformedBlock(t *testing.T) {
 			t.Fatalf("malformed block forwarded")
 		case <-time.After(100 * time.Millisecond):
 		}
+	}
+}
+
+type enqueueTestClient struct {
+	rollup.RollupClient
+	txs   map[uint64]*types.Transaction
+	calls []uint64
+}
+
+func (c *enqueueTestClient) GetEnqueue(index uint64) (*types.Transaction, error) {
+	c.calls = append(c.calls, index)
+	if tx := c.txs[index]; tx != nil {
+		return tx, nil
+	}
+	return nil, fmt.Errorf("missing enqueue %d", index)
+}
+
+func TestValidateBlockEnqueues(t *testing.T) {
+	enqueue := func(index uint64) *types.Transaction {
+		tx := types.NewTransaction(index, common.Address{}, nil, 21000, nil, nil)
+		tx.SetTransactionMeta(&types.TransactionMeta{QueueOrigin: types.QueueOriginL1ToL2, QueueIndex: &index})
+		return tx
+	}
+	seq := types.NewTransaction(0, common.Address{}, nil, 21000, nil, nil)
+	first, second := enqueue(1), enqueue(2)
+	invalid := enqueue(3)
+	invalid.GetMeta().QueueIndex = nil
+	mixed := types.Transactions{first, seq, second}
+	for _, tc := range []struct {
+		name          string
+		chain, height int64
+		checkFirst    bool
+		txs           types.Transactions
+		want          []uint64
+		wantErr       string
+	}{
+		{"boundary", 1088, 23530028, true, mixed, []uint64{1}, ""},
+		{"sepolia boundary", 59902, 14095704, true, mixed, []uint64{1}, ""},
+		{"sepolia activated", 59902, 14095705, false, mixed, []uint64{1, 2}, ""},
+		{"other chain", 12345, 1, false, mixed, []uint64{1, 2}, ""},
+		{"legacy disabled", 1088, 23530028, false, mixed, nil, ""},
+		{"all enqueues", 1088, 23530029, true, mixed, []uint64{1, 2}, ""},
+		{"sequencer first", 1088, 23530029, true, types.Transactions{seq, first, second}, []uint64{1, 2}, ""},
+		{"sequencer checks disabled", 1088, 23530029, false, mixed, []uint64{1, 2}, ""},
+		{"missing index", 1088, 23530029, true, types.Transactions{first, invalid}, []uint64{1}, "invalid queue"},
+		{"lookup error", 1088, 23530029, true, types.Transactions{first, enqueue(4)}, []uint64{1, 4}, "missing enqueue 4"},
+		{"hash mismatch", 1088, 23530029, true, types.Transactions{first, enqueue(5)}, []uint64{1, 5}, "incorrect queue"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &enqueueTestClient{txs: map[uint64]*types.Transaction{1: first, 2: second, 5: second}}
+			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tc.height)}).WithBody(tc.txs, nil)
+			err := validateBlockEnqueues(&params.ChainConfig{ChainID: big.NewInt(tc.chain)}, block, tc.checkFirst, client)
+			if (err != nil) != (tc.wantErr != "") || err != nil && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+			if !slices.Equal(client.calls, tc.want) {
+				t.Fatalf("GetEnqueue calls = %v, want %v", client.calls, tc.want)
+			}
+		})
 	}
 }

@@ -184,19 +184,15 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 			return nil
 		}
 		seqAdapter := manager.syncService.RollupAdapter()
-		if seqAdapter == nil || rcfg.SeqValidHeight == 0 {
-			return nil
-		}
 		rollupClient := manager.syncService.RollupClient()
-		// syncEnqueueIndex := manager.syncService.GetLatestEnqueueIndex()
-		// var latestEnqueueIndex uint64
-		// if syncEnqueueIndex != nil {
-		// 	latestEnqueueIndex = *syncEnqueueIndex
-		// }
 		currentBN := manager.blockchain.CurrentBlock().NumberU64()
-		seqModel, mpcEnabled := manager.syncService.GetSeqAndMpcStatus()
-		// sequencer check enabled: sequencer (not verifier), mpc enabled, current block number >= config seqValidHeight, current block number > startup network block number
-		seqCheckEnabled := seqModel && mpcEnabled && currentBN >= seqAdapter.GetSeqValidHeight() && manager.syncService.IsAboveStartHeight(currentBN)
+		var seqValidHeight uint64
+		var seqCheckEnabled bool
+		if seqAdapter != nil && rcfg.SeqValidHeight != 0 {
+			seqValidHeight = seqAdapter.GetSeqValidHeight()
+			seqModel, mpcEnabled := manager.syncService.GetSeqAndMpcStatus()
+			seqCheckEnabled = seqModel && mpcEnabled && currentBN >= seqValidHeight && manager.syncService.IsAboveStartHeight(currentBN)
+		}
 		var currentEpoch struct {
 			Number     *big.Int
 			Signer     common.Address
@@ -230,35 +226,14 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 					return errors.New(errInfo)
 				}
 			}
-			if seqAdapter.GetSeqValidHeight() > 0 && blockNumber >= seqAdapter.GetSeqValidHeight() {
+			firstTxChecksEnabled := seqValidHeight > 0 && blockNumber >= seqValidHeight
+			if err := validateBlockEnqueues(config, block, firstTxChecksEnabled, rollupClient); err != nil {
+				return err
+			}
+			if firstTxChecksEnabled {
 				tx := block.Transactions()[0]
-				// enqueue tx should not verify sequencer sign
+				// Enqueues do not carry a sequencer signature.
 				if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
-					// check enquene index
-					queueIndex := tx.GetMeta().QueueIndex
-					if queueIndex == nil {
-						return errors.New("handler blocksBeforeInsert invalid queue")
-					}
-					// Not check this index, always get known blocks
-					// if syncEnqueueIndex != nil && *queueIndex <= latestEnqueueIndex {
-					// 	// queueIndex should >= 0
-					// 	errInfo := fmt.Sprintf("handler blocksBeforeInsert queue index replay, latest enqueue index %v, queue index %v", latestEnqueueIndex, *queueIndex)
-					// 	log.Error(errInfo)
-					// 	return errors.New(errInfo)
-					// }
-					// syncEnqueueIndex = queueIndex
-					// latestEnqueueIndex = *queueIndex
-					// check args with dtl l1 enqueue
-					txEnqueue, err := rollupClient.GetEnqueue(*queueIndex)
-					if err != nil {
-						log.Error("handler blocksBeforeInsert get enqueue", "err", err)
-						return err
-					}
-					if txEnqueue.Hash() != tx.Hash() {
-						errInfo := fmt.Sprintf("handler blocksBeforeInsert incorrect queue, incoming hash %v, queue hash %v", tx.Hash().Hex(), txEnqueue.Hash().Hex())
-						log.Error(errInfo)
-						return errors.New(errInfo)
-					}
 					continue
 				}
 				signature := tx.GetSeqSign()
@@ -292,6 +267,12 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 		manager.updateGasPrice(blocks)
 	}
 	manager.downloader = downloader.New(manager.checkpointNumber, chaindb, stateBloom, manager.eventMux, blockchain, nil, manager.removePeer, blocksInsertedDownloader, blocksBeforeInsert)
+	if syncService != nil {
+		// Receipt imports historically skipped sequencer and first-transaction checks.
+		manager.downloader.SetFastSyncBlockValidator(func(block *types.Block) error {
+			return validateBlockEnqueues(config, block, false, syncService.RollupClient())
+		})
+	}
 
 	// Construct the fetcher (short sync)
 	validator := func(header *types.Header) error {
@@ -341,6 +322,48 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 	manager.fetcher = fetcher.New(blockchain.GetBlockByHash, validator, manager.BroadcastBlock, heighter, inserter, manager.removePeer)
 
 	return manager, nil
+}
+
+// Only Andromeda and Metis Sepolia retain historical first-transaction checks.
+func checkAllEnqueues(config *params.ChainConfig, height uint64) bool {
+	switch {
+	case config.IsMetisMainnet():
+		return height > 23_530_028
+	case config.ChainID.Cmp(params.MetisSepoliaChainID) == 0:
+		return height > 14_095_704
+	default:
+		return true
+	}
+}
+
+func validateBlockEnqueues(config *params.ChainConfig, block *types.Block, checkLegacyFirst bool, client rollup.RollupClient) error {
+	txs := block.Transactions()
+	if !checkAllEnqueues(config, block.NumberU64()) {
+		if !checkLegacyFirst || len(txs) == 0 {
+			return nil
+		}
+		txs = txs[:1]
+	}
+	for _, tx := range txs {
+		if tx.QueueOrigin() != types.QueueOriginL1ToL2 {
+			continue
+		}
+		queueIndex := tx.GetMeta().QueueIndex
+		if queueIndex == nil {
+			return errors.New("handler blocksBeforeInsert invalid queue")
+		}
+		txEnqueue, err := client.GetEnqueue(*queueIndex)
+		if err != nil {
+			log.Error("handler blocksBeforeInsert get enqueue", "err", err)
+			return err
+		}
+		if txEnqueue.Hash() != tx.Hash() {
+			err := fmt.Errorf("handler blocksBeforeInsert incorrect queue, incoming hash %v, queue hash %v", tx.Hash().Hex(), txEnqueue.Hash().Hex())
+			log.Error(err.Error())
+			return err
+		}
+	}
+	return nil
 }
 
 func (pm *ProtocolManager) makeProtocol(version uint) p2p.Protocol {
