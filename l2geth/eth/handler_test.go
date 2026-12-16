@@ -758,3 +758,44 @@ func TestValidateBlockEnqueues(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateBlockSignatures(t *testing.T) {
+	key, err := crypto.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := types.NewTransaction(1, common.Address{}, nil, 21000, nil, nil)
+	sig, err := crypto.Sign(first.Hash().Bytes(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.SetSeqSign(&types.SeqSign{R: new(big.Int).SetBytes(sig[:32]), S: new(big.Int).SetBytes(sig[32:64]), V: new(big.Int).SetBytes(sig[64:])})
+	unsigned := types.NewTransaction(2, common.Address{}, nil, 21000, nil, nil)
+	queue := types.NewTransaction(3, common.Address{}, nil, 21000, nil, nil)
+	queue.GetMeta().QueueOrigin = types.QueueOriginL1ToL2
+	for _, tc := range []struct {
+		name          string
+		chain, height int64
+		checkFirst    bool
+		txs           types.Transactions
+		want          string
+	}{
+		{"legacy", 1088, 23530028, true, types.Transactions{first, unsigned}, ""},
+		{"legacy missing", 1088, 23530028, true, types.Transactions{unsigned}, "seq sign is null"},
+		{"legacy receipts", 1088, 23530028, false, types.Transactions{unsigned}, ""},
+		{"mainnet", 1088, 23530029, true, types.Transactions{first, unsigned}, "transaction 1: seq sign is null"},
+		{"receipts", 1088, 23530029, false, types.Transactions{first, unsigned}, "transaction 1: seq sign is null"},
+		{"sepolia legacy", 59902, 14095704, true, types.Transactions{queue, unsigned}, ""},
+		{"sepolia", 59902, 14095705, true, types.Transactions{queue, unsigned}, "transaction 1: seq sign is null"},
+		{"mixed", 59902, 14095705, true, types.Transactions{queue, first, queue}, ""},
+		{"other chain", 12345, 1, false, types.Transactions{queue, unsigned}, "transaction 1: seq sign is null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(tc.height)}).WithBody(tc.txs, nil)
+			err := validateBlockSignatures(&params.ChainConfig{ChainID: big.NewInt(tc.chain)}, block, nil, tc.checkFirst)
+			if (err != nil) != (tc.want != "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+}

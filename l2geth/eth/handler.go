@@ -230,31 +230,8 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 			if err := validateBlockEnqueues(config, block, firstTxChecksEnabled, rollupClient); err != nil {
 				return err
 			}
-			if firstTxChecksEnabled {
-				tx := block.Transactions()[0]
-				// Enqueues do not carry a sequencer signature.
-				if tx.QueueOrigin() == types.QueueOriginL1ToL2 {
-					continue
-				}
-				signature := tx.GetSeqSign()
-				if signature == nil {
-					errInfo := "handler blocksBeforeInsert with nil tx signature"
-					log.Error(errInfo)
-					return errors.New(errInfo)
-				}
-				recoverSeq, err := seqAdapter.RecoverSeqAddress(tx)
-				if err != nil {
-					log.Error("handler blocksBeforeInsert RecoverSeqAddress err", err)
-					return err
-				}
-				log.Debug(fmt.Sprintf("handler blocksBeforeInsert tx seq %v", recoverSeq), "number", blockNumber)
-				// check prevent sequencer signer and height of PoS
-				shouldPrevent := seqAdapter.IsPreRespanSequencer(recoverSeq, blockNumber)
-				if shouldPrevent {
-					errInfo := "handler blocksBeforeInsert with prevent by respan"
-					log.Error(errInfo, "recoverSeq", recoverSeq, "number", blockNumber)
-					return errors.New(errInfo)
-				}
+			if err := validateBlockSignatures(config, block, seqAdapter, firstTxChecksEnabled); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -270,7 +247,10 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 	if syncService != nil {
 		// Receipt imports historically skipped sequencer and first-transaction checks.
 		manager.downloader.SetFastSyncBlockValidator(func(block *types.Block) error {
-			return validateBlockEnqueues(config, block, false, syncService.RollupClient())
+			if err := validateBlockEnqueues(config, block, false, syncService.RollupClient()); err != nil {
+				return err
+			}
+			return validateBlockSignatures(config, block, syncService.RollupAdapter(), false)
 		})
 	}
 
@@ -324,21 +304,37 @@ func NewProtocolManager(config *params.ChainConfig, checkpoint *params.TrustedCh
 	return manager, nil
 }
 
-// Only Andromeda and Metis Sepolia retain historical first-transaction checks.
-func checkAllEnqueues(config *params.ChainConfig, height uint64) bool {
-	switch {
-	case config.IsMetisMainnet():
-		return height > 23_530_028
-	case config.ChainID.Cmp(params.MetisSepoliaChainID) == 0:
-		return height > 14_095_704
-	default:
-		return true
+// Receipt imports have no parent state for epoch lookup. Check signature
+// consistency and the pre-respan restriction before accepting their bodies.
+func validateBlockSignatures(config *params.ChainConfig, block *types.Block, adapter rollup.RollupAdapter, checkLegacyFirst bool) error {
+	txs := block.Transactions()
+	height := block.NumberU64()
+	var signer common.Address
+	if config.IsRollupTxValidationEnabled(height) {
+		addr, err := core.RecoverBlockSequencer(txs)
+		if err != nil || addr == nil {
+			return err
+		}
+		signer = *addr
+	} else {
+		if !checkLegacyFirst || len(txs) == 0 || txs[0].QueueOrigin() == types.QueueOriginL1ToL2 {
+			return nil
+		}
+		var err error
+		signer, err = core.RecoverSeqAddress(txs[0])
+		if err != nil {
+			return err
+		}
 	}
+	if adapter != nil && adapter.IsPreRespanSequencer(signer.Hex(), height) {
+		return errors.New("handler blocksBeforeInsert with prevent by respan")
+	}
+	return nil
 }
 
 func validateBlockEnqueues(config *params.ChainConfig, block *types.Block, checkLegacyFirst bool, client rollup.RollupClient) error {
 	txs := block.Transactions()
-	if !checkAllEnqueues(config, block.NumberU64()) {
+	if !config.IsRollupTxValidationEnabled(block.NumberU64()) {
 		if !checkLegacyFirst || len(txs) == 0 {
 			return nil
 		}

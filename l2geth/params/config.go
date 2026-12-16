@@ -526,6 +526,18 @@ func (c *ChainConfig) IsSeqSetPeerEnabled(num *big.Int) bool {
 	return isForked(MetisFallbackRollupConfig.SeqSetPeerHeight, num)
 }
 
+// IsRollupTxValidationEnabled selects per-transaction enqueue and sequencer checks.
+func (c *ChainConfig) IsRollupTxValidationEnabled(height uint64) bool {
+	switch {
+	case c.IsMetisMainnet():
+		return height > 23_530_028
+	case c.ChainID.Cmp(MetisSepoliaChainID) == 0:
+		return height > 14_095_704
+	default:
+		return true
+	}
+}
+
 func (c *ChainConfig) IsMetisMainnet() bool {
 	return c.ChainID.Cmp(MetisMainnetChainID) == 0
 }

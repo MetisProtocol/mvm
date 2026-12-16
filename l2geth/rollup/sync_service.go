@@ -19,6 +19,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/log"
+	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/ethereum/go-ethereum/crypto"
 
 	"github.com/MetisProtocol/mvm/l2geth/core/rawdb"
@@ -972,6 +973,51 @@ func (s *SyncService) SetLatestBatchIndex(index *uint64) {
 	}
 }
 
+func (s *SyncService) verifyBlockSequencer(config *params.ChainConfig, block *types.Block) error {
+	height := block.NumberU64()
+	txs := block.Transactions()
+	tx := txs[0]
+	lookup := tx
+	var signer *common.Address
+	if config.IsRollupTxValidationEnabled(height) {
+		// Imported transactions must already be signed, even on a sequencer node.
+		var err error
+		signer, err = core.RecoverBlockSequencer(txs)
+		if err != nil {
+			return err
+		}
+		for _, candidate := range txs {
+			if candidate.QueueOrigin() != types.QueueOriginL1ToL2 {
+				tx = candidate
+				break
+			}
+		}
+		lookup = tx
+		// Only a standalone recommit may select the incoming sequencer.
+		// A nil transaction requests the ordinary epoch signer.
+		if to := tx.To(); len(txs) > 1 && to != nil && *to == config.MetisSeqSetContract() {
+			if recommit, _, _, _ := core.DecodeReCommitData(tx.Data()); recommit {
+				lookup = nil
+			}
+		}
+	}
+	expected, err := s.GetTxSequencer(lookup, height)
+	if err != nil {
+		return err
+	}
+	if signer != nil {
+		if *signer != expected {
+			return core.ErrIncorrectSequencer
+		}
+		if seqModel, enabled := s.GetSeqAndMpcStatus(); !seqModel || !enabled {
+			return nil
+		}
+	}
+	// Preserve local sequencer and pre-respan checks, including enqueue-only blocks.
+	_, err = s.makeOrVerifySequencerSign(tx, height, expected)
+	return err
+}
+
 // applyBlock is a higher level API for applying a block
 func (s *SyncService) applyBlock(block *types.Block) error {
 	if block == nil || len(block.Transactions()) == 0 {
@@ -1004,15 +1050,7 @@ func (s *SyncService) applyBlock(block *types.Block) error {
 		return nil
 	}
 
-	// verify sequencer sign of txs[0]blockNumber := s.bc.CurrentBlock().NumberU64()
-	tx := txs[0]
-	expectSeq, err := s.GetTxSequencer(tx, block.NumberU64())
-	if err != nil {
-		log.Error("GetTxSequencer err ", "err", err)
-		return err
-	}
-	_, err = s.makeOrVerifySequencerSign(tx, block.NumberU64(), expectSeq)
-	if err != nil {
+	if err := s.verifyBlockSequencer(s.bc.Config(), block); err != nil {
 		return err
 	}
 
