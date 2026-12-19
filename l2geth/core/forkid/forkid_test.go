@@ -19,12 +19,34 @@ package forkid
 import (
 	"bytes"
 	"math"
+	"math/big"
 	"testing"
 
 	"github.com/MetisProtocol/mvm/l2geth/common"
 	"github.com/MetisProtocol/mvm/l2geth/params"
 	"github.com/MetisProtocol/mvm/l2geth/rlp"
 )
+
+func TestMetisBalanceResetForkID(t *testing.T) {
+	old := params.MetisMainnetBalanceResetBlock
+	t.Cleanup(func() { params.MetisMainnetBalanceResetBlock = old })
+	params.MetisMainnetBalanceResetBlock = nil
+	cfg := &params.ChainConfig{ChainID: params.MetisMainnetChainID}
+	genesis := common.Hash{1}
+	unscheduled := newID(cfg, genesis, 0)
+	if unscheduled.Next != 0 {
+		t.Fatalf("unexpected mainnet activation at %d", unscheduled.Next)
+	}
+	params.MetisMainnetBalanceResetBlock = big.NewInt(42)
+	before, at := newID(cfg, genesis, 41), newID(cfg, genesis, 42)
+	if before.Hash != unscheduled.Hash || before.Next != 42 || at.Hash == before.Hash || at.Next != 0 {
+		t.Fatalf("unexpected fork IDs before %v, at %v", before, at)
+	}
+	cfg.ChainID = params.MetisSepoliaChainID
+	if got := newID(cfg, genesis, 42); got != unscheduled {
+		t.Fatalf("mainnet reset changed Sepolia fork ID to %v", got)
+	}
+}
 
 // TestCreation tests that different genesis and fork rule combinations result in
 // the correct fork ID.

@@ -223,6 +223,10 @@ func gatherForks(config *params.ChainConfig) []uint64 {
 			forks = append(forks, rule.Uint64())
 		}
 	}
+	// The Metis schedule lives outside the genesis ChainConfig fields.
+	if block := config.MetisBalanceResetBlock(); block != nil {
+		forks = append(forks, block.Uint64())
+	}
 	// Sort the fork block numbers to permit chronologival XOR
 	for i := 0; i < len(forks); i++ {
 		for j := i + 1; j < len(forks); j++ {

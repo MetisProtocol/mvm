@@ -745,6 +745,9 @@ func deriveL2States(logger log.Logger,
 
 		logger.Info("State retrieved", "block", block.Number().Uint64())
 
+		if err := state.ApplyMetisBalanceReset(l2Chain.Config(), blockHeader.Number); err != nil {
+			return nil, fmt.Errorf("failed to reset METIS balances at block %d: %w", block.NumberU64(), err)
+		}
 		txs := block.Transactions()
 		emptyAddress := l2common.Address{}
 		receipts := make(types.Receipts, 0, len(txs))

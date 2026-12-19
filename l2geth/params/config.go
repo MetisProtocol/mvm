@@ -240,6 +240,10 @@ var (
 	// MetisSepoliaRFDUpdateForkNum is the height at which the refund(RFD) update fork activates on Goerli.
 	MetisSepoliaRFDUpdateForkNum = big.NewInt(600000)
 
+	// MetisMainnetBalanceResetBlock schedules the one-time Andromeda burn
+	// and zero-address correction. Leave nil until scheduled.
+	MetisMainnetBalanceResetBlock *big.Int
+
 	MetisMainnetRollupConfig = &MVMRollupConfig{
 		SeqSetContract:   common.HexToAddress("0x0fe382b74C3894B65c10E5C12ae60Bbd8FAf5b48"),
 		SeqSetHeight:     big.NewInt(15214531),
@@ -540,6 +544,14 @@ func (c *ChainConfig) IsRollupTxValidationEnabled(height uint64) bool {
 
 func (c *ChainConfig) IsMetisMainnet() bool {
 	return c.ChainID.Cmp(MetisMainnetChainID) == 0
+}
+
+// MetisBalanceResetBlock returns the schedule shared by l2geth and op-program.
+func (c *ChainConfig) MetisBalanceResetBlock() *big.Int {
+	if c.ChainID != nil && c.IsMetisMainnet() {
+		return MetisMainnetBalanceResetBlock
+	}
+	return nil
 }
 
 // CheckCompatible checks whether scheduled fork transitions have been imported

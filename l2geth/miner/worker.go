@@ -814,6 +814,10 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 	if err != nil {
 		return err
 	}
+	// Single-transaction and DeSeq blocks both start from this parent state.
+	if err := state.ApplyMetisBalanceReset(w.chainConfig, header.Number); err != nil {
+		return err
+	}
 	env := &environment{
 		signer:    types.NewEIP155Signer(w.chainConfig.ChainID),
 		state:     state,

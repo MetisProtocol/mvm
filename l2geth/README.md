@@ -110,6 +110,38 @@ checkpoint constant, snapshot count assertions and acquisition date, and run
 `go test ./params ./core -run Checkpoint` from this directory. Updating checkpoints
 requires a code release; there is no runtime override or disable flag.
 
+### Andromeda one-time METIS balance reset
+
+The fork is **disabled** while `MetisMainnetBalanceResetBlock` in
+`params/config.go` is nil. To schedule it, set this shared parameter to the
+agreed future L2 block number and release matching versions of the sequencer,
+verifiers, full nodes and `op-program` before that block. The height is part
+of the Andromeda fork ID. There is no runtime override.
+
+On chain ID `1088`, before the first transaction at that height, the OVM
+applies both changes to the parent state.
+
+- Clear the eight balances listed in `params/metis_balance_reset.go` and
+  subtract their exact sum in wei from `MVM_Coinbase._totalSupply` (slot 2).
+- Debit exactly `39864711177577535` wei from the zero address, preserving
+  its remaining balance. This debit leaves total supply unchanged, even
+  when the eight accounts already have zero balances.
+
+The [Andromeda audit at block 23,182,122](https://github.com/metis-devops/metis-l2state/blob/f51afd37967b6d93aa7f92ec6ae948bc81dd1619/docs/ovm-reports/mainnet.json)
+attributes the excess of summed balances over supply to historical gas
+shortfalls. Before activation, independently verify that the excess still
+matches the fixed debit and that the deployed storage layout is unchanged.
+Execution reads only the affected slots. If the supply cannot cover the burn
+or the zero address cannot cover the debit, execution fails before any write.
+
+The transition changes the state root without a transaction, gas charge,
+receipt or event. Transfers received in the fork block and later are retained.
+Replaying the block after a reorg uses the new parent's balances.
+
+For a post-fork `metis-l2state` migration, omit the pre-fork report from
+`--ovm-audit-summary`. The report requires the old discrepancy. With the
+flag omitted, migration checks that summed balances equal total supply.
+
 ### OVM_ETH migration address records
 
 While OVM mode is active (`rcfg.UsingOVM`), balance setters and standard
