@@ -241,8 +241,8 @@ var (
 	MetisSepoliaRFDUpdateForkNum = big.NewInt(600000)
 
 	// MetisMainnetBalanceResetBlock schedules the one-time Andromeda burn
-	// and zero-address correction. Leave nil until scheduled.
-	MetisMainnetBalanceResetBlock *big.Int
+	// and zero-address correction before the first transaction in this block.
+	MetisMainnetBalanceResetBlock = big.NewInt(23_552_355)
 
 	MetisMainnetRollupConfig = &MVMRollupConfig{
 		SeqSetContract:   common.HexToAddress("0x0fe382b74C3894B65c10E5C12ae60Bbd8FAf5b48"),

@@ -32,9 +32,7 @@ func (o balanceResetOracle) StateBatchesByHash(common.Hash) []common.Hash {
 }
 
 func TestMetisBalanceResetDerivation(t *testing.T) {
-	old := params.MetisMainnetBalanceResetBlock
-	t.Cleanup(func() { params.MetisMainnetBalanceResetBlock = old })
-	params.MetisMainnetBalanceResetBlock = big.NewInt(25_000_000)
+	const fork = 23_552_355
 	cfg := chainconfig.MetisAndromedaChainConfig
 	key, err := crypto.GenerateKey()
 	require.NoError(t, err)
@@ -44,7 +42,7 @@ func TestMetisBalanceResetDerivation(t *testing.T) {
 	db := rawdb.NewMemoryDatabase()
 	defer db.Close()
 	parent := (&core.Genesis{
-		Number: 24_999_999, Config: cfg,
+		Number: fork - 1, Config: cfg,
 		Alloc: core.GenesisAlloc{
 			common.Address{}: {Balance: big.NewInt(params.MetisZeroAddressCorrectionWei)},
 			sender:           {Balance: big.NewInt(100_000)},
@@ -56,7 +54,7 @@ func TestMetisBalanceResetDerivation(t *testing.T) {
 	}).ToBlock(db)
 	extra, err := rollup.NewExtraData(1, common.Address{}, parent.Hash(), parent.Number())
 	require.NoError(t, err)
-	safe := &rollup.BatchHeader{BatchRoot: parent.Root(), BatchSize: big.NewInt(1), PrevTotalElements: big.NewInt(24_999_998), ExtraData: extra}
+	safe := &rollup.BatchHeader{BatchRoot: parent.Root(), BatchSize: big.NewInt(1), PrevTotalElements: big.NewInt(fork - 2), ExtraData: extra}
 	oracle := balanceResetOracle{l2test.NewKvStateOracle(t, db), parent, safe}
 
 	// The first transaction credits the cleared account and pays the fee vault.
@@ -66,7 +64,7 @@ func TestMetisBalanceResetDerivation(t *testing.T) {
 	tx.SetL1Timestamp(10)
 	tx, err = types.SignTx(tx, types.NewEIP155Signer(cfg.ChainID), key)
 	require.NoError(t, err)
-	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(25_000_000), Time: 10}).WithBody([]*types.Transaction{tx}, nil)
+	block := types.NewBlockWithHeader(&types.Header{Number: big.NewInt(fork), Time: 10}).WithBody([]*types.Transaction{tx}, nil)
 	disputed := &rollup.BatchHeader{BatchSize: big.NewInt(1), PrevTotalElements: parent.Number()}
 	roots, err := deriveL2States(log.New(), oracle, nil, oracle, cfg, safe.Hash(), []*types.Block{block}, safe, disputed)
 	require.NoError(t, err)

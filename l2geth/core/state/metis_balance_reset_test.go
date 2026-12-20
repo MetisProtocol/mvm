@@ -9,11 +9,10 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/rollup/dump"
 )
 
-func newMetisBalanceResetState(t *testing.T, fork *big.Int) (*StateDB, *params.ChainConfig) {
+const metisBalanceResetHeight = 23_552_355
+
+func newMetisBalanceResetState(t *testing.T) (*StateDB, *params.ChainConfig) {
 	t.Helper()
-	old := params.MetisMainnetBalanceResetBlock
-	t.Cleanup(func() { params.MetisMainnetBalanceResetBlock = old })
-	params.MetisMainnetBalanceResetBlock = fork
 	s := newOVMPreimageState(t, true)
 	s.SetCode(dump.OvmEthAddress, []byte{0x00})
 	cfg := *params.AllCliqueProtocolChanges
@@ -22,8 +21,7 @@ func newMetisBalanceResetState(t *testing.T, fork *big.Int) (*StateDB, *params.C
 }
 
 func TestMetisBalanceReset(t *testing.T) {
-	fork := big.NewInt(25_000_000)
-	s, cfg := newMetisBalanceResetState(t, fork)
+	s, cfg := newMetisBalanceResetState(t)
 	if n := len(params.MetisBalanceResetAccounts()); n != 8 {
 		t.Fatalf("reset covers %d accounts, want 8", n)
 	}
@@ -70,17 +68,16 @@ func TestMetisBalanceReset(t *testing.T) {
 	parentRoot := s.IntermediateRoot(true)
 
 	for _, tc := range []struct {
-		name                       string
-		chainID, scheduled, number *big.Int
+		name    string
+		chainID *big.Int
+		number  int64
 	}{
-		{"disabled", params.MetisMainnetChainID, nil, fork},
-		{"before", params.MetisMainnetChainID, fork, big.NewInt(24_999_999)},
-		{"after", params.MetisMainnetChainID, fork, big.NewInt(25_000_001)},
-		{"sepolia", params.MetisSepoliaChainID, fork, fork},
+		{"before", params.MetisMainnetChainID, metisBalanceResetHeight - 1},
+		{"after", params.MetisMainnetChainID, metisBalanceResetHeight + 1},
+		{"sepolia", params.MetisSepoliaChainID, metisBalanceResetHeight},
 	} {
 		cfg.ChainID = tc.chainID
-		params.MetisMainnetBalanceResetBlock = tc.scheduled
-		if err := s.ApplyMetisBalanceReset(cfg, tc.number); err != nil {
+		if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(tc.number)); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
 		if got := s.IntermediateRoot(true); got != parentRoot {
@@ -88,8 +85,7 @@ func TestMetisBalanceReset(t *testing.T) {
 		}
 	}
 	cfg.ChainID = params.MetisMainnetChainID
-	params.MetisMainnetBalanceResetBlock = fork
-	if err := s.ApplyMetisBalanceReset(cfg, fork); err != nil {
+	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(metisBalanceResetHeight)); err != nil {
 		t.Fatal(err)
 	}
 	if got := s.GetCommittedState(token, GetOVMBalanceKey(holder)); got != (common.Hash{}) {
@@ -107,7 +103,7 @@ func TestMetisBalanceReset(t *testing.T) {
 }
 
 func TestMetisBalanceResetCorrectionWithoutBurn(t *testing.T) {
-	s, cfg := newMetisBalanceResetState(t, big.NewInt(1))
+	s, cfg := newMetisBalanceResetState(t)
 	// Reproduce the audited totals with the other holders aggregated into one.
 	total, _ := new(big.Int).SetString("6473281893488982723656198", 10)
 	supply, _ := new(big.Int).SetString("6473281853624271546078663", 10)
@@ -117,7 +113,7 @@ func TestMetisBalanceResetCorrectionWithoutBurn(t *testing.T) {
 	s.SetBalance(other, supply)
 	s.SetBalance(common.Address{}, new(big.Int).Sub(total, supply))
 	s.Finalise(true)
-	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(1)); err != nil {
+	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(metisBalanceResetHeight)); err != nil {
 		t.Fatal(err)
 	}
 	if s.GetBalance(common.Address{}).Sign() != 0 || s.GetBalance(other).Cmp(supply) != 0 {
@@ -129,7 +125,7 @@ func TestMetisBalanceResetCorrectionWithoutBurn(t *testing.T) {
 }
 
 func TestMetisBalanceResetRejectsInsufficientSupply(t *testing.T) {
-	s, cfg := newMetisBalanceResetState(t, big.NewInt(1))
+	s, cfg := newMetisBalanceResetState(t)
 	s.SetBalance(common.Address{}, big.NewInt(params.MetisZeroAddressCorrectionWei))
 	max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 256), big.NewInt(1))
 	s.SetState(dump.OvmEthAddress, common.HexToHash("0x02"), common.BigToHash(max))
@@ -137,7 +133,7 @@ func TestMetisBalanceResetRejectsInsufficientSupply(t *testing.T) {
 	s.SetBalance(accounts[0], max)
 	s.SetBalance(accounts[1], big.NewInt(1))
 	before := s.IntermediateRoot(true)
-	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(1)); err == nil {
+	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(metisBalanceResetHeight)); err == nil {
 		t.Fatal("accepted a burn larger than total supply")
 	}
 	if s.IntermediateRoot(true) != before {
@@ -146,12 +142,12 @@ func TestMetisBalanceResetRejectsInsufficientSupply(t *testing.T) {
 }
 
 func TestMetisBalanceResetRejectsInsufficientZeroBalance(t *testing.T) {
-	s, cfg := newMetisBalanceResetState(t, big.NewInt(1))
+	s, cfg := newMetisBalanceResetState(t)
 	s.SetState(dump.OvmEthAddress, common.HexToHash("0x02"), common.BigToHash(big.NewInt(99)))
 	s.SetBalance(params.MetisBalanceResetAccounts()[0], big.NewInt(99))
 	s.SetBalance(common.Address{}, big.NewInt(params.MetisZeroAddressCorrectionWei-1))
 	before := s.IntermediateRoot(true)
-	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(1)); err == nil {
+	if err := s.ApplyMetisBalanceReset(cfg, big.NewInt(metisBalanceResetHeight)); err == nil {
 		t.Fatal("accepted a correction larger than the zero-address balance")
 	}
 	if s.IntermediateRoot(true) != before {

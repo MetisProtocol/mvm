@@ -112,14 +112,14 @@ requires a code release; there is no runtime override or disable flag.
 
 ### Andromeda one-time METIS balance reset
 
-The fork is **disabled** while `MetisMainnetBalanceResetBlock` in
-`params/config.go` is nil. To schedule it, set this shared parameter to the
-agreed future L2 block number and release matching versions of the sequencer,
-verifiers, full nodes and `op-program` before that block. The height is part
-of the Andromeda fork ID. There is no runtime override.
+The fork activates at L2 block **23,552,355** on Andromeda (chain ID `1088`).
+The sequencer, verifiers, full nodes and `op-program` must use the same
+`MetisMainnetBalanceResetBlock` in `params/config.go` before processing
+that block. The height is part of the Andromeda fork ID. There is no
+runtime override.
 
-On chain ID `1088`, before the first transaction at that height, the OVM
-applies both changes to the parent state.
+The OVM applies both changes once to the state of block 23,552,354,
+before processing the first transaction of block 23,552,355.
 
 - Clear the eight balances listed in `params/metis_balance_reset.go` and
   subtract their exact sum in wei from `MVM_Coinbase._totalSupply` (slot 2).
