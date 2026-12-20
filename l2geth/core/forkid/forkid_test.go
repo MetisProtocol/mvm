@@ -42,6 +42,32 @@ func TestMetisBalanceResetForkID(t *testing.T) {
 	}
 }
 
+func TestMetisBalanceResetForkFilter(t *testing.T) {
+	const fork = 23_552_355
+	cfg := &params.ChainConfig{ChainID: params.MetisMainnetChainID}
+	genesis := common.Hash{1}
+	// An old peer has the pre-fork checksum but does not announce the reset.
+	legacy := ID{Hash: newID(cfg, genesis, fork-1).Hash}
+	var head uint64
+	filter := newFilter(cfg, genesis, func() uint64 { return head })
+	for _, tc := range []struct {
+		head       uint64
+		wantLegacy error
+	}{
+		{fork - 1, nil},
+		{fork, ErrRemoteStale},
+		{fork + 1, ErrRemoteStale},
+	} {
+		head = tc.head
+		if err := filter(newID(cfg, genesis, head-1)); err != nil {
+			t.Errorf("head %d: rejected upgraded peer one block behind: %v", head, err)
+		}
+		if err := filter(legacy); err != tc.wantLegacy {
+			t.Errorf("head %d: legacy peer got %v, want %v", head, err, tc.wantLegacy)
+		}
+	}
+}
+
 // TestCreation tests that different genesis and fork rule combinations result in
 // the correct fork ID.
 func TestCreation(t *testing.T) {

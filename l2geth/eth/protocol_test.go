@@ -157,8 +157,9 @@ func TestForkIDSplit(t *testing.T) {
 	var (
 		engine = ethash.NewFaker()
 
-		configNoFork  = &params.ChainConfig{HomesteadBlock: big.NewInt(1)}
+		configNoFork  = &params.ChainConfig{ChainID: big.NewInt(1), HomesteadBlock: big.NewInt(1)}
 		configProFork = &params.ChainConfig{
+			ChainID:        big.NewInt(1),
 			HomesteadBlock: big.NewInt(1),
 			EIP150Block:    big.NewInt(2),
 			EIP155Block:    big.NewInt(2),
@@ -183,8 +184,13 @@ func TestForkIDSplit(t *testing.T) {
 		ethNoFork, _  = NewProtocolManager(configNoFork, nil, downloader.FullSync, 1, new(event.TypeMux), new(testTxPool), engine, chainNoFork, dbNoFork, 1, nil, []string{"web3", "net", "eth"}, nil, nil)
 		ethProFork, _ = NewProtocolManager(configProFork, nil, downloader.FullSync, 1, new(event.TypeMux), new(testTxPool), engine, chainProFork, dbProFork, 1, nil, []string{"web3", "net", "eth"}, nil, nil)
 	)
+	defer engine.Close()
+	defer chainNoFork.Stop()
+	defer chainProFork.Stop()
 	ethNoFork.Start(1000)
 	ethProFork.Start(1000)
+	defer ethNoFork.Stop()
+	defer ethProFork.Stop()
 
 	// Both nodes should allow the other to connect (same genesis, next fork is the same)
 	p2pNoFork, p2pProFork := p2p.MsgPipe()
@@ -201,6 +207,8 @@ func TestForkIDSplit(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 		p2pNoFork.Close()
 		p2pProFork.Close()
+		<-errc
+		<-errc
 	}
 	// Progress into Homestead. Fork's match, so we don't care what the future holds
 	chainNoFork.InsertChain(blocksNoFork[:1])
@@ -220,27 +228,38 @@ func TestForkIDSplit(t *testing.T) {
 	case <-time.After(250 * time.Millisecond):
 		p2pNoFork.Close()
 		p2pProFork.Close()
+		<-errc
+		<-errc
 	}
 	// Progress into Spurious. Forks mismatch, signalling differing chains, reject
 	chainNoFork.InsertChain(blocksNoFork[1:2])
 	chainProFork.InsertChain(blocksProFork[1:2])
 
 	p2pNoFork, p2pProFork = p2p.MsgPipe()
+	defer p2pNoFork.Close()
+	defer p2pProFork.Close()
 	peerNoFork = newPeer(64, p2p.NewPeer(enode.ID{1}, "", nil), p2pNoFork)
 	peerProFork = newPeer(64, p2p.NewPeer(enode.ID{2}, "", nil), p2pProFork)
 
-	errc = make(chan error, 2)
-	go func() { errc <- ethNoFork.handle(peerProFork) }()
-	go func() { errc <- ethProFork.handle(peerNoFork) }()
+	// Both peers reject the split, with different errors depending on which
+	// side knows about the fork. Check each direction independently.
+	noForkErr, proForkErr := make(chan error, 1), make(chan error, 1)
+	go func() { noForkErr <- ethNoFork.handle(peerProFork) }()
+	go func() { proForkErr <- ethProFork.handle(peerNoFork) }()
 
-	select {
-	case err := <-errc:
-		if want := errResp(ErrForkIDRejected, "%v", forkid.ErrLocalIncompatibleOrStale); err.Error() != want.Error() {
-			t.Fatalf("fork ID rejection error mismatch: have %v, want %v", err, want)
+	checkRejected := func(result <-chan error, reason error) {
+		t.Helper()
+		select {
+		case err := <-result:
+			if want := errResp(ErrForkIDRejected, "%v", reason); err == nil || err.Error() != want.Error() {
+				t.Fatalf("fork ID rejection error mismatch: have %v, want %v", err, want)
+			}
+		case <-time.After(250 * time.Millisecond):
+			t.Fatalf("split peer not rejected, want %v", reason)
 		}
-	case <-time.After(250 * time.Millisecond):
-		t.Fatalf("split peers not rejected")
 	}
+	checkRejected(noForkErr, forkid.ErrLocalIncompatibleOrStale)
+	checkRejected(proForkErr, forkid.ErrRemoteStale)
 }
 
 // This test checks that received transactions are added to the local pool.

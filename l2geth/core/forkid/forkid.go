@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"hash/crc32"
-	"math"
 	"math/big"
 	"reflect"
 	"strings"
@@ -116,9 +115,6 @@ func newFilter(config *params.ChainConfig, genesis common.Hash, headfn func() ui
 		hash = checksumUpdate(hash, fork)
 		sums[i+1] = checksumToBytes(hash)
 	}
-	// Add two sentries to simplify the fork checks and don't require special
-	// casing the last one.
-	forks = append(forks, math.MaxUint64) // Last fork will never be passed
 
 	// Create a validator that will filter out incompatible chains
 	return func(id ID) error {
@@ -142,15 +138,14 @@ func newFilter(config *params.ChainConfig, genesis common.Hash, headfn func() ui
 		//        information.
 		//   4. Reject in all other cases.
 		head := headfn()
-		for i, fork := range forks {
-			// If our head is beyond this fork, continue to the next (we have a dummy
-			// fork of maxuint64 as the last item to always fail this check eventually).
-			if head > fork {
+		for i, sum := range sums {
+			// Like newID, count each fork from its activation block onward.
+			// The last checksum has no subsequent fork.
+			if i < len(forks) && head >= forks[i] {
 				continue
 			}
-			// Found the first unpassed fork block, check if our current state matches
-			// the remote checksum (rule #1).
-			if sums[i] == id.Hash {
+			// Check if our current state matches the remote checksum (rule #1).
+			if sum == id.Hash {
 				// Fork checksum matched, check if a remote future fork block already passed
 				// locally without the local node being aware of it (rule #1a).
 				if id.Next > 0 && head >= id.Next {
