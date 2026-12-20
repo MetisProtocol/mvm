@@ -5,9 +5,6 @@ Metis is a next-generation Layer 2 Ethereum solution, designed to empower decent
 ## Directory Structure
 
 <pre>
-├── <a href="./go/op-challenger">op-challenger</a>: Dispute game challenge agent
-├── <a href="./go/op-preimage">op-preimage</a>: Go bindings for Preimage Oracle
-├── <a href="./go/op-program">op-program</a>: Fault proof program
 ├── <a href="./l2geth">l2geth</a>: geth fork for Metis execution layer
 ├── <a href="./packages">packages</a>
 │   ├── <a href="./packages/contracts">contracts</a>: Metis L1 and L2 smart contracts
