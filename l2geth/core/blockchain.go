@@ -36,6 +36,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/consensus"
 	"github.com/MetisProtocol/mvm/l2geth/core/rawdb"
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
+	"github.com/MetisProtocol/mvm/l2geth/core/tracing"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/core/vm"
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
@@ -174,6 +175,7 @@ type BlockChain struct {
 	prefetcher Prefetcher // Block state prefetcher interface
 	processor  Processor  // Block transaction processor interface
 	vmConfig   vm.Config
+	archive    tracing.Archive
 
 	badBlocks       *lru.Cache                     // Bad block cache
 	shouldPreserve  func(*types.Block) bool        // Function used to determine whether should preserve the given block.
@@ -303,6 +305,17 @@ func (bc *BlockChain) getProcInterrupt() bool {
 	return atomic.LoadInt32(&bc.procInterrupt) == 1
 }
 
+// lockChain serializes chain mutations with shutdown. On success the caller
+// owns chainmu and must release it after publishing any trace events.
+func (bc *BlockChain) lockChain() bool {
+	bc.chainmu.Lock()
+	if bc.getProcInterrupt() {
+		bc.chainmu.Unlock()
+		return false
+	}
+	return true
+}
+
 // GetVMConfig returns the block chain VM config.
 func (bc *BlockChain) GetVMConfig() *vm.Config {
 	return &bc.vmConfig
@@ -392,7 +405,9 @@ func (bc *BlockChain) loadLastState() error {
 func (bc *BlockChain) SetHead(head uint64) error {
 	log.Warn("Rewinding blockchain", "target", head)
 
-	bc.chainmu.Lock()
+	if !bc.lockChain() {
+		return errInsertionInterrupted
+	}
 	defer bc.chainmu.Unlock()
 
 	updateFn := func(db ethdb.KeyValueWriter, header *types.Header) {
@@ -467,7 +482,11 @@ func (bc *BlockChain) SetHead(head uint64) error {
 	bc.txLookupCache.Purge()
 	bc.futureBlocks.Purge()
 
-	return bc.loadLastState()
+	if err := bc.loadLastState(); err != nil {
+		return err
+	}
+	bc.traceHead()
+	return nil
 }
 
 // FastSyncCommitHead sets the current head block to the one defined by the hash
@@ -485,9 +504,12 @@ func (bc *BlockChain) FastSyncCommitHead(hash common.Hash) error {
 		return err
 	}
 	// If all checks out, manually set the head block
-	bc.chainmu.Lock()
+	if !bc.lockChain() {
+		return errInsertionInterrupted
+	}
 	bc.currentBlock.Store(block)
 	headBlockGauge.Update(int64(block.NumberU64()))
+	bc.traceHead()
 	bc.chainmu.Unlock()
 
 	log.Info("Committed new head block", "number", block.Number(), "hash", hash)
@@ -556,7 +578,9 @@ func (bc *BlockChain) ResetWithGenesisBlock(genesis *types.Block) error {
 	if err := bc.SetHead(0); err != nil {
 		return err
 	}
-	bc.chainmu.Lock()
+	if !bc.lockChain() {
+		return errInsertionInterrupted
+	}
 	defer bc.chainmu.Unlock()
 
 	// Prepare the genesis block and reinitialise the chain
@@ -841,15 +865,33 @@ func (bc *BlockChain) TrieNode(hash common.Hash) ([]byte, error) {
 // Stop stops the blockchain service. If any imports are currently in progress
 // it will abort them using the procInterrupt.
 func (bc *BlockChain) Stop() {
+	if err := bc.StopAndFlushTraces(); err != nil {
+		log.Error("Failed to finish trace archive", "err", err)
+	}
+}
+
+// StopAndFlushTraces stops the chain like Stop and returns the archive error
+// to callers such as offline importers that need to report incomplete output.
+func (bc *BlockChain) StopAndFlushTraces() error {
 	if !atomic.CompareAndSwapInt32(&bc.running, 0, 1) {
-		return
+		return nil
 	}
 	// Unsubscribe all subscriptions registered from blockchain
 	bc.scope.Close()
 	close(bc.quit)
 	atomic.StoreInt32(&bc.procInterrupt, 1)
 
+	// A seal can arrive after the miner has stopped. Let writers already
+	// past the interrupt check finish registering before waiting. Release
+	// the lock before draining receipt imports and doing archive I/O.
+	bc.chainmu.Lock()
+	archive := bc.archive
+	bc.chainmu.Unlock()
 	bc.wg.Wait()
+	var traceErr error
+	if archive != nil {
+		traceErr = archive.Close()
+	}
 
 	// Ensure the state of a recent block is also stored to disk before exiting.
 	// We're writing three different states to catch different restart scenarios:
@@ -878,6 +920,7 @@ func (bc *BlockChain) Stop() {
 	}
 
 	log.Info("Blockchain manager stopped")
+	return traceErr
 }
 
 func (bc *BlockChain) procFutureBlocks() {
@@ -910,7 +953,9 @@ const (
 // Rollback is designed to remove a chain of links from the database that aren't
 // certain enough to be valid.
 func (bc *BlockChain) Rollback(chain []common.Hash) {
-	bc.chainmu.Lock()
+	if !bc.lockChain() {
+		return
+	}
 	defer bc.chainmu.Unlock()
 
 	batch := bc.db.NewBatch()
@@ -951,6 +996,7 @@ func (bc *BlockChain) Rollback(chain []common.Hash) {
 	if err := bc.truncateAncient(bc.hc.CurrentHeader().Number.Uint64()); err != nil {
 		log.Crit("Truncate ancient store failed", "err", err)
 	}
+	bc.traceHead()
 }
 
 // truncateAncient rewinds the blockchain to the specified header and deletes all
@@ -999,9 +1045,15 @@ func (bc *BlockChain) InsertReceiptChain(blockChain types.Blocks, receiptChain [
 			return i, err
 		}
 	}
-	// We don't require the chainMu here since we want to maximize the
-	// concurrency of header insertion and receipt insertion.
+	// Serialize registration with Stop, but allow receipt processing to run
+	// concurrently with header insertion.
+	bc.chainmu.RLock()
+	if bc.getProcInterrupt() {
+		bc.chainmu.RUnlock()
+		return 0, errInsertionInterrupted
+	}
 	bc.wg.Add(1)
+	bc.chainmu.RUnlock()
 	defer bc.wg.Done()
 
 	var (
@@ -1322,20 +1374,59 @@ func (bc *BlockChain) writeKnownBlock(block *types.Block) error {
 
 	current := bc.CurrentBlock()
 	if block.ParentHash() != current.Hash() {
-		if err := bc.reorg(current, block); err != nil {
+		if _, err := bc.reorg(current, block); err != nil {
 			return err
 		}
 	}
 	bc.writeHeadBlock(block)
+	bc.traceHead()
 	return nil
+}
+
+// SetTraceArchive installs the archive once at startup, before starting the
+// downloader and miner. Stop drains outstanding writes.
+func (bc *BlockChain) SetTraceArchive(archive tracing.Archive) {
+	bc.chainmu.Lock()
+	defer bc.chainmu.Unlock()
+	bc.archive = archive
+}
+
+func (bc *BlockChain) traceHead() {
+	if bc.archive != nil {
+		bc.archive.OnHead(bc.CurrentBlock())
+	}
+}
+
+// NewBlockTrace isolates one execution attempt from concurrent sealing tasks,
+// state prefetch, and RPC replays using the chain's default VM configuration.
+func (bc *BlockChain) NewBlockTrace() *tracing.Block {
+	if bc.archive == nil {
+		return nil
+	}
+	return bc.archive.NewBlock()
+}
+
+// BlockVMConfig returns a private configuration for the importer or miner.
+func (bc *BlockChain) BlockVMConfig(trace *tracing.Block) vm.Config {
+	cfg := bc.vmConfig
+	if trace != nil {
+		cfg.Hooks = trace.Hooks
+	}
+	return cfg
 }
 
 // WriteBlockWithState writes the block and all associated state to the database.
 func (bc *BlockChain) WriteBlockWithState(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool) (status WriteStatus, err error) {
-	bc.chainmu.Lock()
-	defer bc.chainmu.Unlock()
+	return bc.WriteBlockWithTrace(block, receipts, logs, state, emitHeadEvent, tracing.Results{})
+}
 
-	return bc.writeBlockWithState(block, receipts, logs, state, emitHeadEvent)
+// WriteBlockWithTrace commits a sealed block together with its execution results.
+func (bc *BlockChain) WriteBlockWithTrace(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool, results tracing.Results) (WriteStatus, error) {
+	if !bc.lockChain() {
+		return NonStatTy, errInsertionInterrupted
+	}
+	defer bc.chainmu.Unlock()
+	return bc.writeBlockWithState(block, receipts, logs, state, emitHeadEvent, results)
 }
 
 // restoreBlockMeta restores transaction meta when block commit failed.
@@ -1349,7 +1440,7 @@ func (bc *BlockChain) restoreBlockMeta(blockNumber uint64, txCount int, meta *ty
 
 // writeBlockWithState writes the block and all associated state to the database,
 // but is expects the chain mutex to be held.
-func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool) (status WriteStatus, err error) {
+func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.Receipt, logs []*types.Log, state *state.StateDB, emitHeadEvent bool, results tracing.Results) (status WriteStatus, err error) {
 	if err := verifyBlockCheckpoint(bc.chainConfig, block.NumberU64(), block.Hash()); err != nil {
 		return NonStatTy, err
 	}
@@ -1466,10 +1557,11 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 			reorg = !currentPreserve && (blockPreserve || mrand.Float64() < 0.5)
 		}
 	}
+	var change *tracing.Reorg
 	if reorg {
 		// Reorganise the chain if the parent is not the head block
 		if block.ParentHash() != currentBlock.Hash() {
-			if err := bc.reorg(currentBlock, block); err != nil {
+			if change, err = bc.reorg(currentBlock, block); err != nil {
 				return NonStatTy, err
 			}
 		}
@@ -1482,6 +1574,9 @@ func (bc *BlockChain) writeBlockWithState(block *types.Block, receipts []*types.
 		bc.writeHeadBlock(block)
 	}
 	bc.futureBlocks.Remove(block.Hash())
+	if bc.archive != nil {
+		bc.archive.OnBlock(block, status == CanonStatTy, results, change)
+	}
 
 	if status == CanonStatTy {
 		bc.chainFeed.Send(ChainEvent{Block: block, Hash: block.Hash(), Logs: logs})
@@ -1514,11 +1609,38 @@ func (bc *BlockChain) addFutureBlock(block *types.Block) error {
 	return nil
 }
 
+// InsertChain imports a batch of blocks, returning the index of any failure.
 func (bc *BlockChain) InsertChain(chain types.Blocks) (int, error) {
 	return bc.InsertChainWithFunc(chain, nil)
 }
 
-// InsertChain attempts to insert the given batch of blocks in to the canonical
+// prefetchNext takes a snapshot before launching speculative execution.
+// AsMessage updates Metis metadata, which the importer concurrently reads
+// when validating the transaction root. Neither path shares a trace collector.
+func (bc *BlockChain) prefetchNext(it *insertIterator, root common.Hash, interrupt *uint32) {
+	if bc.cacheConfig.TrieCleanNoPrefetch {
+		return
+	}
+	next, err := it.peek()
+	if err != nil || next == nil {
+		return
+	}
+	block := next.CopyForExecution()
+	start := time.Now()
+	bc.wg.Go(func() {
+		throwaway, err := state.New(root, bc.stateCache)
+		if err != nil {
+			return
+		}
+		bc.prefetcher.Prefetch(block, throwaway, bc.vmConfig, interrupt)
+		blockPrefetchExecuteTimer.Update(time.Since(start))
+		if atomic.LoadUint32(interrupt) == 1 {
+			blockPrefetchInterruptMeter.Mark(1)
+		}
+	})
+}
+
+// InsertChainWithFunc attempts to insert a batch of blocks into the canonical
 // chain or, otherwise, create a fork. If an error is returned it will return
 // the index number of the failing block as well an error describing what went
 // wrong.
@@ -1559,8 +1681,14 @@ func (bc *BlockChain) InsertChainWithFunc(chain types.Blocks, f interface{}) (in
 		}
 	}
 	// Pre-checks passed, start the full block imports
+	if !bc.lockChain() {
+		if f != nil {
+			f.(func())()
+		}
+		bc.blockProcFeed.Send(false)
+		return 0, errInsertionInterrupted
+	}
 	bc.wg.Add(1)
-	bc.chainmu.Lock()
 	// NOTE 20210724
 	// n, err := bc.insertChainWithFunc(chain, true, func() {
 	// 	bc.chainmu.Unlock()
@@ -1793,27 +1921,12 @@ func (bc *BlockChain) insertChainWithFunc(chain types.Blocks, verifySeals bool, 
 		if err != nil {
 			return it.index, err
 		}
-		// If we have a followup block, run that against the current state to pre-cache
-		// transactions and probabilistically some of the account/storage trie nodes.
 		var followupInterrupt uint32
-
-		if !bc.cacheConfig.TrieCleanNoPrefetch {
-			if followup, err := it.peek(); followup != nil && err == nil {
-				followup := followup
-				go func(start time.Time) {
-					throwaway, _ := state.New(parent.Root, bc.stateCache)
-					bc.prefetcher.Prefetch(followup, throwaway, bc.vmConfig, &followupInterrupt)
-
-					blockPrefetchExecuteTimer.Update(time.Since(start))
-					if atomic.LoadUint32(&followupInterrupt) == 1 {
-						blockPrefetchInterruptMeter.Mark(1)
-					}
-				}(time.Now())
-			}
-		}
+		bc.prefetchNext(it, parent.Root, &followupInterrupt)
 		// Process block using the parent state as reference point
 		substart := time.Now()
-		receipts, logs, usedGas, err := bc.processor.Process(block, statedb, bc.vmConfig)
+		trace := bc.NewBlockTrace()
+		receipts, logs, usedGas, err := bc.processor.Process(block, statedb, bc.BlockVMConfig(trace))
 		if err != nil {
 			bc.reportBlock(block, receipts, err)
 			atomic.StoreUint32(&followupInterrupt, 1)
@@ -1852,7 +1965,7 @@ func (bc *BlockChain) insertChainWithFunc(chain types.Blocks, verifySeals bool, 
 
 		// Write the block to the chain and get the status.
 		substart = time.Now()
-		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false)
+		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false, trace.Snapshot())
 		if err != nil {
 			atomic.StoreUint32(&followupInterrupt, 1)
 			return it.index, err
@@ -2119,24 +2232,8 @@ func (bc *BlockChain) insertChainWithFuncAndCh(chain types.Blocks, verifySeals b
 			cherr <- err
 			return it.index, err
 		}
-		// If we have a followup block, run that against the current state to pre-cache
-		// transactions and probabilistically some of the account/storage trie nodes.
 		var followupInterrupt uint32
-
-		if !bc.cacheConfig.TrieCleanNoPrefetch {
-			if followup, err := it.peek(); followup != nil && err == nil {
-				followup := followup
-				go func(start time.Time) {
-					throwaway, _ := state.New(parent.Root, bc.stateCache)
-					bc.prefetcher.Prefetch(followup, throwaway, bc.vmConfig, &followupInterrupt)
-
-					blockPrefetchExecuteTimer.Update(time.Since(start))
-					if atomic.LoadUint32(&followupInterrupt) == 1 {
-						blockPrefetchInterruptMeter.Mark(1)
-					}
-				}(time.Now())
-			}
-		}
+		bc.prefetchNext(it, parent.Root, &followupInterrupt)
 
 		// check seqset
 		err = processSeqSetBlock(bc, statedb, block, parent)
@@ -2147,7 +2244,8 @@ func (bc *BlockChain) insertChainWithFuncAndCh(chain types.Blocks, verifySeals b
 
 		// Process block using the parent state as reference point
 		substart := time.Now()
-		receipts, logs, usedGas, err := bc.processor.Process(block, statedb, bc.vmConfig)
+		trace := bc.NewBlockTrace()
+		receipts, logs, usedGas, err := bc.processor.Process(block, statedb, bc.BlockVMConfig(trace))
 		if err != nil {
 			bc.reportBlock(block, receipts, err)
 			atomic.StoreUint32(&followupInterrupt, 1)
@@ -2190,7 +2288,7 @@ func (bc *BlockChain) insertChainWithFuncAndCh(chain types.Blocks, verifySeals b
 
 		// Write the block to the chain and get the status.
 		substart = time.Now()
-		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false)
+		status, err := bc.writeBlockWithState(block, receipts, logs, statedb, false, trace.Snapshot())
 		if err != nil {
 			atomic.StoreUint32(&followupInterrupt, 1)
 			chn <- it.index
@@ -2389,7 +2487,7 @@ func (bc *BlockChain) insertSideChain(block *types.Block, it *insertIterator) (i
 // reorg takes two blocks, an old chain and a new chain and will reconstruct the
 // blocks and inserts them to be part of the new canonical chain and accumulates
 // potential missing transactions and post an event about them.
-func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
+func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) (*tracing.Reorg, error) {
 	var (
 		newChain    types.Blocks
 		oldChain    types.Blocks
@@ -2460,10 +2558,10 @@ func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
 		}
 	}
 	if oldBlock == nil {
-		return fmt.Errorf("invalid old chain")
+		return nil, fmt.Errorf("invalid old chain")
 	}
 	if newBlock == nil {
-		return fmt.Errorf("invalid new chain")
+		return nil, fmt.Errorf("invalid new chain")
 	}
 	// Both sides of the reorg are at the same number, reduce both until the common
 	// ancestor is found
@@ -2483,17 +2581,17 @@ func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
 		// Step back with both chains
 		oldBlock = bc.GetBlock(oldBlock.ParentHash(), oldBlock.NumberU64()-1)
 		if oldBlock == nil {
-			return fmt.Errorf("invalid old chain")
+			return nil, fmt.Errorf("invalid old chain")
 		}
 		newBlock = bc.GetBlock(newBlock.ParentHash(), newBlock.NumberU64()-1)
 		if newBlock == nil {
-			return fmt.Errorf("invalid new chain")
+			return nil, fmt.Errorf("invalid new chain")
 		}
 	}
 	// Check legacy side-chain blocks before publishing any canonical changes.
 	for _, block := range newChain {
 		if err := verifyBlockCheckpoint(bc.chainConfig, block.NumberU64(), block.Hash()); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	// Ensure the user sees large reorgs
@@ -2556,7 +2654,17 @@ func (bc *BlockChain) reorg(oldBlock, newBlock *types.Block) error {
 			bc.chainSideFeed.Send(ChainSideEvent{Block: oldChain[i]})
 		}
 	}
-	return nil
+	if bc.archive == nil {
+		return nil, nil
+	}
+	change := &tracing.Reorg{Ancestor: commonBlock.Hash()}
+	for _, block := range oldChain {
+		change.Removed = append(change.Removed, block.Hash())
+	}
+	for i := len(newChain) - 1; i >= 0; i-- {
+		change.Added = append(change.Added, newChain[i].Hash())
+	}
+	return change, nil
 }
 
 func (bc *BlockChain) update() {
@@ -2627,9 +2735,10 @@ func (bc *BlockChain) InsertHeaderChain(chain []*types.Header, checkFreq int) (i
 	}
 
 	// Make sure only one thread manipulates the chain at once
-	bc.chainmu.Lock()
+	if !bc.lockChain() {
+		return 0, errInsertionInterrupted
+	}
 	defer bc.chainmu.Unlock()
-
 	bc.wg.Add(1)
 	defer bc.wg.Done()
 

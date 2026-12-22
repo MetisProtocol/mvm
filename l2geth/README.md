@@ -11,6 +11,12 @@ flags.
 
 A prebuilt Docker image is available at `metisdao/l2geth`.
 
+### Native call tracing
+
+Use [native call tracing](docs/native-tracing.md) to archive calls during sync,
+Rollup block production or RLP import with `--vmtrace callTracer`. The guide
+covers configuration, recovery, canonical chain changes and RPC compatibility.
+
 ### P2P block source whitelist
 
 Use `--p2p.whitelist /path/to/block-peers.json` to restrict which peers can supply

@@ -16,10 +16,14 @@
 
 package vm
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 // List execution errors
 var (
+	ErrExecutionReverted        = errors.New("evm: execution reverted")
 	ErrOutOfGas                 = errors.New("out of gas")
 	ErrCodeStoreOutOfGas        = errors.New("contract creation code storage out of gas")
 	ErrDepth                    = errors.New("max call depth exceeded")
@@ -29,3 +33,11 @@ var (
 	ErrNoCompatibleInterpreter  = errors.New("no compatible interpreter")
 	ErrGasUintOverflow          = errors.New("gas uint64 overflow")
 )
+
+// ErrInvalidOpCode preserves MVM's error text while allowing tracers to
+// identify an invalid instruction without parsing an error string.
+type ErrInvalidOpCode OpCode
+
+func (op ErrInvalidOpCode) Error() string {
+	return fmt.Sprintf("invalid opcode 0x%x", int(op))
+}

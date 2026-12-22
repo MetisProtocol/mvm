@@ -303,7 +303,7 @@ func TestCheckpointRejectsStoredSideChainPromotion(t *testing.T) {
 			} else {
 				bc := &BlockChain{chainConfig: checkpointConfig(), db: db, hc: hc}
 				bc.blockCache, _ = lru.New(16)
-				err = bc.reorg(parent, tip)
+				_, err = bc.reorg(parent, tip)
 			}
 			requireCheckpointError(t, err, 100_000, bad.Hash())
 			if !reflect.DeepEqual(before, checkpointDBSnapshot(db)) {

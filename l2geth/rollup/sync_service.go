@@ -201,7 +201,11 @@ func NewSyncService(ctx context.Context, cfg Config, txpool *core.TxPool, bc *co
 	// reorgs and also favors safety over liveliness. If a transaction breaks
 	// things downstream, it is expected that this channel will halt ingestion
 	// of additional transactions by the SyncService.
-	service.chainHeadSub = service.bc.SubscribeChainHeadEvent(service.chainHeadCh)
+	// A passive P2P node has no ingestion loop to consume these notifications.
+	// It subscribes only while applying a locally submitted transaction.
+	if service.enable || cfg.SeqBridgeUrl != "" && !service.verifier {
+		service.chainHeadSub = service.bc.SubscribeChainHeadEvent(service.chainHeadCh)
+	}
 
 	// Initial sync service setup if it is enabled. This code depends on
 	// a remote server that indexes the layer one contracts. Place this
@@ -535,11 +539,14 @@ func (s *SyncService) IsSyncing() bool {
 func (s *SyncService) Stop() error {
 	s.scope.Close()
 	s.txOtherScope.Close()
-	s.chainHeadSub.Unsubscribe()
-	close(s.chainHeadCh)
-	close(s.syncQueueFromOthers)
+	if s.chainHeadSub != nil {
+		s.chainHeadSub.Unsubscribe()
+		close(s.chainHeadCh)
+	}
+	// The protocol manager owns the incoming queue and a downloader may be
+	// finishing a batch. Cancel the receiver without closing its input.
 	if s.cancel != nil {
-		defer s.cancel()
+		s.cancel()
 	}
 	return nil
 }
@@ -549,9 +556,18 @@ func (s *SyncService) HandleSyncFromOther() {
 		return
 	}
 
-	for block := range s.syncQueueFromOthers {
-		// inactive sequencers update local tx pool from active sequencer
-		if !s.verifier {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case block, ok := <-s.syncQueueFromOthers:
+			if !ok {
+				return
+			}
+			// Inactive sequencers update their local pool from the active one.
+			if s.verifier {
+				continue
+			}
 			blockNumber := block.NumberU64()
 			for index, tx := range block.Transactions() {
 				log.Debug("Handle SyncFromOther ", "tx", tx.Hash(), "index", index, "block", blockNumber)
@@ -1848,10 +1864,11 @@ func (s *SyncService) ValidateAndApplySequencerTransaction(tx *types.Transaction
 	if err := s.txpool.ValidateTx(tx, local); err != nil {
 		return fmt.Errorf("invalid transaction: %w", err)
 	}
-	if err := s.applyTransaction(tx, true); err != nil {
-		return err
+	if s.chainHeadSub == nil {
+		sub := s.bc.SubscribeChainHeadEvent(s.chainHeadCh)
+		defer sub.Unsubscribe()
 	}
-	return nil
+	return s.applyTransaction(tx, true)
 }
 
 // syncer represents a function that can sync remote items and then returns the

@@ -205,6 +205,10 @@ func (evm *EVM) Interpreter() Interpreter {
 // the necessary steps to create accounts and reverses the state in case of an
 // execution error or failed value transfer.
 func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	if evm.vmConfig.Hooks != nil {
+		evm.captureBegin(CALL, caller.Address(), addr, input, gas, value)
+		defer func() { evm.captureEnd(ret, gas-leftOverGas, err) }()
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -267,7 +271,7 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 	// when we're in homestead this also counts for code storage gas errors.
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != errExecutionReverted {
+		if err != ErrExecutionReverted {
 			contract.UseGas(contract.Gas)
 		}
 	}
@@ -282,6 +286,10 @@ func (evm *EVM) Call(caller ContractRef, addr common.Address, input []byte, gas 
 // CallCode differs from Call in the sense that it executes the given address'
 // code with the caller as context.
 func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, gas uint64, value *big.Int) (ret []byte, leftOverGas uint64, err error) {
+	if evm.vmConfig.Hooks != nil {
+		evm.captureBegin(CALLCODE, caller.Address(), addr, input, gas, value)
+		defer func() { evm.captureEnd(ret, gas-leftOverGas, err) }()
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -307,7 +315,7 @@ func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, 
 	ret, err = run(evm, contract, input, false)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != errExecutionReverted {
+		if err != ErrExecutionReverted {
 			contract.UseGas(contract.Gas)
 		}
 	}
@@ -320,6 +328,10 @@ func (evm *EVM) CallCode(caller ContractRef, addr common.Address, input []byte, 
 // DelegateCall differs from CallCode in the sense that it executes the given address'
 // code with the caller as context and the caller is set to the caller of the caller.
 func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	if evm.vmConfig.Hooks != nil {
+		evm.captureBegin(DELEGATECALL, caller.Address(), addr, input, gas, caller.(*Contract).Value())
+		defer func() { evm.captureEnd(ret, gas-leftOverGas, err) }()
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -340,7 +352,7 @@ func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []by
 	ret, err = run(evm, contract, input, false)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != errExecutionReverted {
+		if err != ErrExecutionReverted {
 			contract.UseGas(contract.Gas)
 		}
 	}
@@ -352,6 +364,10 @@ func (evm *EVM) DelegateCall(caller ContractRef, addr common.Address, input []by
 // Opcodes that attempt to perform such modifications will result in exceptions
 // instead of performing the modifications.
 func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte, gas uint64) (ret []byte, leftOverGas uint64, err error) {
+	if evm.vmConfig.Hooks != nil {
+		evm.captureBegin(STATICCALL, caller.Address(), addr, input, gas, nil)
+		defer func() { evm.captureEnd(ret, gas-leftOverGas, err) }()
+	}
 	if evm.vmConfig.NoRecursion && evm.depth > 0 {
 		return nil, gas, nil
 	}
@@ -381,7 +397,7 @@ func (evm *EVM) StaticCall(caller ContractRef, addr common.Address, input []byte
 	ret, err = run(evm, contract, input, true)
 	if err != nil {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != errExecutionReverted {
+		if err != ErrExecutionReverted {
 			contract.UseGas(contract.Gas)
 		}
 	}
@@ -401,7 +417,18 @@ func (c *codeAndHash) Hash() common.Hash {
 }
 
 // create creates a new contract using code as deployment code.
-func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64, value *big.Int, address common.Address) ([]byte, common.Address, uint64, error) {
+func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64, value *big.Int, address common.Address, op OpCode) (ret []byte, created common.Address, leftOverGas uint64, err error) {
+	// The OVM may replace the derived address. Delay entry until it is
+	// resolved, but still report failed depth, balance and whitelist checks.
+	entered := false
+	if evm.vmConfig.Hooks != nil {
+		defer func() {
+			if !entered {
+				evm.captureBegin(op, caller.Address(), address, codeAndHash.code, gas, value)
+			}
+			evm.captureEnd(ret, gas-leftOverGas, err)
+		}()
+	}
 	// Depth check execution. Fail if we're trying to execute above the
 	// limit.
 	if evm.depth > int(params.CallCreateDepth) {
@@ -421,7 +448,7 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 				// If we're unable to properly encode the error then just return the original message.
 				return nil, common.Address{}, gas, solerr
 			}
-			return ret, common.Address{}, gas, errExecutionReverted
+			return ret, common.Address{}, gas, ErrExecutionReverted
 		}
 
 		// Get the system address for this caller.
@@ -433,6 +460,10 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 		if sysAddr != rcfg.ZeroSystemAddress && evm.StateDB.GetNonce(caller.Address()) == 0 {
 			address = sysAddr
 		}
+	}
+	if evm.vmConfig.Hooks != nil {
+		evm.captureBegin(op, caller.Address(), address, codeAndHash.code, gas, value)
+		entered = true
 	}
 	nonce := evm.StateDB.GetNonce(caller.Address())
 	evm.StateDB.SetNonce(caller.Address(), nonce+1)
@@ -468,7 +499,7 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 	}
 	start := time.Now()
 
-	ret, err := run(evm, contract, nil, false)
+	ret, err = run(evm, contract, nil, false)
 
 	// check whether the max code size has been exceeded
 	maxCodeSizeExceeded := evm.chainRules.IsEIP158 && len(ret) > params.MaxCodeSize
@@ -490,7 +521,7 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 	// when we're in homestead this also counts for code storage gas errors.
 	if maxCodeSizeExceeded || (err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas)) {
 		evm.StateDB.RevertToSnapshot(snapshot)
-		if err != errExecutionReverted {
+		if err != ErrExecutionReverted {
 			contract.UseGas(contract.Gas)
 		}
 	}
@@ -507,7 +538,7 @@ func (evm *EVM) create(caller ContractRef, codeAndHash *codeAndHash, gas uint64,
 // Create creates a new contract using code as deployment code.
 func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
 	contractAddr = crypto.CreateAddress(caller.Address(), evm.StateDB.GetNonce(caller.Address()))
-	return evm.create(caller, &codeAndHash{code: code}, gas, value, contractAddr)
+	return evm.create(caller, &codeAndHash{code: code}, gas, value, contractAddr, CREATE)
 }
 
 // Create2 creates a new contract using code as deployment code.
@@ -517,7 +548,7 @@ func (evm *EVM) Create(caller ContractRef, code []byte, gas uint64, value *big.I
 func (evm *EVM) Create2(caller ContractRef, code []byte, gas uint64, endowment *big.Int, salt *big.Int) (ret []byte, contractAddr common.Address, leftOverGas uint64, err error) {
 	codeAndHash := &codeAndHash{code: code}
 	contractAddr = crypto.CreateAddress2(caller.Address(), common.BigToHash(salt), codeAndHash.Hash().Bytes())
-	return evm.create(caller, codeAndHash, gas, endowment, contractAddr)
+	return evm.create(caller, codeAndHash, gas, endowment, contractAddr, CREATE2)
 }
 
 // ChainConfig returns the environment's chain configuration
@@ -545,7 +576,28 @@ func (evm *EVM) AddressWhitelisted(addr common.Address) bool {
 
 func (evm *EVM) VMConfig() *Config { return &evm.vmConfig }
 
-func (evm *EVM) BuyL1FeeFailTracer(caller common.Address, addr common.Address, input []byte, gas, gasUsed uint64, value *big.Int, err error) {
+func (evm *EVM) captureBegin(op OpCode, from, to common.Address, input []byte, gas uint64, value *big.Int) {
+	if enter := evm.vmConfig.Hooks.OnEnter; enter != nil {
+		enter(evm.depth, byte(op), from, to, input, gas, value)
+	}
+}
+
+func (evm *EVM) captureEnd(output []byte, gasUsed uint64, err error) {
+	if exit := evm.vmConfig.Hooks.OnExit; exit != nil {
+		reverted := err != nil && (evm.chainRules.IsHomestead || err != ErrCodeStoreOutOfGas)
+		exit(evm.depth, output, gasUsed, err, reverted)
+	}
+}
+
+func (evm *EVM) BuyL1FeeFailTracer(caller common.Address, addr common.Address, input []byte, gas, gasUsed uint64, value *big.Int, err error, create bool) {
+	if evm.vmConfig.Hooks != nil {
+		op := CALL
+		if create {
+			op = CREATE
+		}
+		evm.captureBegin(op, caller, addr, input, gas, value)
+		evm.captureEnd(nil, gasUsed, err)
+	}
 	if evm.vmConfig.Debug && evm.vmConfig.Tracer != nil {
 		evm.vmConfig.Tracer.CaptureStart(caller, addr, false, input, gas, value)
 		evm.vmConfig.Tracer.CaptureEnd(nil, gasUsed, 0, err)

@@ -41,6 +41,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/eth/downloader"
 	"github.com/MetisProtocol/mvm/l2geth/eth/filters"
 	"github.com/MetisProtocol/mvm/l2geth/eth/gasprice"
+	"github.com/MetisProtocol/mvm/l2geth/eth/tracers/live"
 	"github.com/MetisProtocol/mvm/l2geth/ethclient"
 	"github.com/MetisProtocol/mvm/l2geth/ethdb"
 	"github.com/MetisProtocol/mvm/l2geth/event"
@@ -122,7 +123,7 @@ func (s *Ethereum) SetContractBackend(backend bind.ContractBackend) {
 
 // New creates a new Ethereum object (including the
 // initialisation of the common Ethereum object)
-func New(ctx *node.ServiceContext, config *Config) (*Ethereum, error) {
+func New(ctx *node.ServiceContext, config *Config) (service *Ethereum, err error) {
 	// Ensure configuration values are compatible and sane
 	if config.SyncMode == downloader.LightSync {
 		return nil, errors.New("can't run eth.Ethereum in light sync mode, use les.LightEthereum")
@@ -151,6 +152,7 @@ func New(ctx *node.ServiceContext, config *Config) (*Ethereum, error) {
 	}
 	chainConfig, genesisHash, genesisErr := core.SetupGenesisBlockWithOverride(chainDb, config.Genesis, config.OverrideIstanbul, config.OverrideMuirGlacier)
 	if _, ok := genesisErr.(*params.ConfigCompatError); genesisErr != nil && !ok {
+		chainDb.Close()
 		return nil, genesisErr
 	}
 	log.Info("Initialised chain configuration", "config", chainConfig)
@@ -169,6 +171,26 @@ func New(ctx *node.ServiceContext, config *Config) (*Ethereum, error) {
 		bloomRequests:  make(chan chan *bloombits.Retrieval),
 		bloomIndexer:   NewBloomIndexer(chainDb, params.BloomBitsBlocks, params.BloomConfirms),
 	}
+
+	// Construction starts background work before all configuration (including
+	// the trace archive) has been validated. Release it on every failed start.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if eth.syncService != nil {
+			eth.syncService.Stop()
+		}
+		if eth.txPool != nil {
+			eth.txPool.Stop()
+		}
+		eth.bloomIndexer.Close()
+		if eth.blockchain != nil {
+			eth.blockchain.Stop()
+		}
+		eth.engine.Close()
+		chainDb.Close()
+	}()
 
 	bcVersion := rawdb.ReadDatabaseVersion(chainDb)
 	var dbVer = "<nil>"
@@ -210,14 +232,21 @@ func New(ctx *node.ServiceContext, config *Config) (*Ethereum, error) {
 		eth.blockchain.SetHead(compat.RewindTo)
 		rawdb.WriteChainConfig(chainDb, genesisHash, chainConfig)
 	}
+	if err := live.Attach(eth.blockchain, config.VMTrace, config.VMTraceJsonConfig); err != nil {
+		return nil, err
+	}
 	eth.bloomIndexer.Start(eth.blockchain)
 
 	if config.TxPool.Journal != "" {
 		config.TxPool.Journal = ctx.ResolvePath(config.TxPool.Journal)
 	}
 	eth.txPool = core.NewTxPool(config.TxPool, chainConfig, eth.blockchain)
-	// chan size 128 set to downloader.MaxBlockFetch
-	syncQueueFromOthers := make(chan *types.Block, 128)
+	// Only the sequencer and bridge peer consume imported transactions.
+	// A full node without a consumer would stall after one download batch.
+	var syncQueueFromOthers chan *types.Block
+	if !config.Rollup.IsVerifier && (config.Rollup.Eth1SyncServiceEnable || config.Rollup.SeqBridgeUrl != "") {
+		syncQueueFromOthers = make(chan *types.Block, downloader.MaxBlockFetch)
+	}
 	eth.syncService, err = rollup.NewSyncService(context.Background(), config.Rollup, eth.txPool, eth.blockchain, eth.chainDb, syncQueueFromOthers)
 	if err != nil {
 		return nil, fmt.Errorf("Cannot initialize syncservice: %w", err)
@@ -602,11 +631,12 @@ func (s *Ethereum) Stop() error {
 		s.rpcClient.Close()
 	}
 
+	s.miner.Stop()
+	s.miner.Close()
 	s.bloomIndexer.Close()
 	s.blockchain.Stop()
 	s.engine.Close()
 	s.txPool.Stop()
-	s.miner.Stop()
 	s.eventMux.Stop()
 	s.syncService.Stop()
 

@@ -1233,19 +1233,14 @@ func (pm *ProtocolManager) updateGasPrice(blocks types.Blocks) {
 }
 
 func (pm *ProtocolManager) updateTxQueue(blocks types.Blocks) {
-	log.Info("handle blocks inserted by fetcher or downloader", "len", len(blocks))
+	if pm.txQueues == nil {
+		return
+	}
 	for _, block := range blocks {
-		pm.txQueues <- block
-		// for _, tx := range block.Transactions() {
-		// 	index := tx.GetMeta().Index
-		// 	if index == nil {
-		// 		log.Info("handle blocks inerted of fetcher or downloader, nil index")
-		// 		continue
-		// 	}
-		// 	log.Info("handle blocks inerted of fetcher or downloader", "tx index", *index)
-		// 	if pm.txQueues != nil {
-		// 		pm.txQueues <- tx
-		// 	}
-		// }
+		select {
+		case pm.txQueues <- block:
+		case <-pm.quitSync:
+			return
+		}
 	}
 }

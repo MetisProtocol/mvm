@@ -368,6 +368,19 @@ func (b *Block) WithSeal(header *Header) *Block {
 	}
 }
 
+// CopyForExecution isolates the transaction metadata that AsMessage fills
+// in. The header, payloads and existing metadata values remain read-only.
+func (b *Block) CopyForExecution() *Block {
+	txs := make(Transactions, len(b.transactions))
+	for i, tx := range b.transactions {
+		txs[i] = &Transaction{data: tx.data, meta: tx.meta, l2tx: tx.l2tx}
+		if from := tx.from.Load(); from != nil {
+			txs[i].from.Store(from)
+		}
+	}
+	return &Block{header: b.header, transactions: txs, uncles: b.uncles}
+}
+
 // WithBody returns a new block with the given transaction and uncle contents.
 func (b *Block) WithBody(transactions []*Transaction, uncles []*Header) *Block {
 	block := &Block{

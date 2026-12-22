@@ -14,14 +14,17 @@
 // You should have received a copy of the GNU Lesser General Public License
 // along with the go-ethereum library. If not, see <http://www.gnu.org/licenses/>.
 
-// Package tracers is a collection of JavaScript transaction tracers.
+// Package tracers provides native and JavaScript transaction tracers.
 package tracers
 
 import (
+	"encoding/json"
 	"strings"
 	"unicode"
 
+	"github.com/MetisProtocol/mvm/l2geth/core/vm"
 	"github.com/MetisProtocol/mvm/l2geth/eth/tracers/internal/tracers"
+	"github.com/MetisProtocol/mvm/l2geth/eth/tracers/native"
 )
 
 // all contains all the built in JavaScript tracers by name.
@@ -50,4 +53,34 @@ func tracer(name string) (string, bool) {
 		return tracer, true
 	}
 	return "", false
+}
+
+// RPCTracer exposes lifecycle methods shared by the Go and JS implementations.
+type RPCTracer interface {
+	GetResult() (json.RawMessage, error)
+	Stop(error)
+}
+
+// NewTracer selects the native hooks or the opcode logger for one RPC execution.
+func NewTracer(name string, config json.RawMessage, cfg *vm.Config) (RPCTracer, error) {
+	if name == "callTracer" {
+		var opts native.CallConfig
+		if len(config) != 0 {
+			if err := json.Unmarshal(config, &opts); err != nil {
+				return nil, err
+			}
+		}
+		tracer := native.NewCallTracer(opts)
+		cfg.Hooks = tracer.Hooks()
+		return tracer, nil
+	}
+	if name == "callTracerLegacy" {
+		name = "callTracer"
+	}
+	tracer, err := New(name)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Debug, cfg.Tracer = true, tracer
+	return tracer, nil
 }

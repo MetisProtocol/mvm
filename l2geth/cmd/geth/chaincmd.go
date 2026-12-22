@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -44,6 +45,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/eth/downloader"
+	"github.com/MetisProtocol/mvm/l2geth/eth/tracers/live"
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/log"
 	"github.com/MetisProtocol/mvm/l2geth/trie"
@@ -94,6 +96,8 @@ will fail if there is no genesis block configured.`,
 			utils.GCModeFlag,
 			utils.CacheDatabaseFlag,
 			utils.CacheGCFlag,
+			utils.VMTraceFlag,
+			utils.VMTraceJSONConfigFlag,
 		},
 		Category: "BLOCKCHAIN COMMANDS",
 		Description: `
@@ -315,11 +319,15 @@ func importChain(ctx *cli.Context) error {
 	if len(ctx.Args()) < 1 {
 		utils.Fatalf("This command requires an argument.")
 	}
-	stack := makeFullNode(ctx)
+	stack, cfg := makeConfigNode(ctx)
 	defer stack.Close()
 
 	chain, db := utils.MakeChain(ctx, stack)
 	defer db.Close()
+	if err := live.Attach(chain, cfg.Eth.VMTrace, cfg.Eth.VMTraceJsonConfig); err != nil {
+		chain.Stop()
+		return err
+	}
 
 	// Start periodically gathering memory profiles
 	var peakMemAlloc, peakMemSys uint64
@@ -339,18 +347,19 @@ func importChain(ctx *cli.Context) error {
 	// Import the chain
 	start := time.Now()
 
-	if len(ctx.Args()) == 1 {
-		if err := utils.ImportChain(chain, ctx.Args().First()); err != nil {
-			log.Error("Import error", "err", err)
-		}
-	} else {
-		for _, arg := range ctx.Args() {
-			if err := utils.ImportChain(chain, arg); err != nil {
-				log.Error("Import error", "file", arg, "err", err)
-			}
+	// Try every input, then report any incomplete chain or archive to the CLI.
+	var importErr error
+	for _, arg := range ctx.Args() {
+		if err := utils.ImportChain(chain, arg); err != nil {
+			importErr = errors.Join(importErr, fmt.Errorf("import %s: %w", arg, err))
 		}
 	}
-	chain.Stop()
+	if err := chain.StopAndFlushTraces(); err != nil {
+		importErr = errors.Join(importErr, fmt.Errorf("incomplete trace archive after import: %w", err))
+	}
+	if importErr != nil {
+		return importErr
+	}
 	fmt.Printf("Import done in %v.\n\n", time.Since(start))
 
 	// Output pre-compaction stats mostly to see the import trashing

@@ -32,6 +32,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/consensus/misc"
 	"github.com/MetisProtocol/mvm/l2geth/core"
 	"github.com/MetisProtocol/mvm/l2geth/core/state"
+	"github.com/MetisProtocol/mvm/l2geth/core/tracing"
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/log"
@@ -47,9 +48,6 @@ const (
 	// txChanSize is the size of channel listening to NewTxsEvent.
 	// The number is referenced from the size of tx pool.
 	txChanSize = 4096
-
-	// chainHeadChanSize is the size of channel listening to ChainHeadEvent.
-	chainHeadChanSize = 10
 
 	// chainSideChanSize is the size of channel listening to ChainSideEvent.
 	chainSideChanSize = 10
@@ -99,6 +97,7 @@ var (
 
 // environment is the worker's current environment and holds all of the current state information.
 type environment struct {
+	trace  *tracing.Block
 	signer types.Signer
 
 	state     *state.StateDB // apply state changes here
@@ -117,6 +116,7 @@ type environment struct {
 
 // task contains all information for consensus engine sealing and result submitting.
 type task struct {
+	trace     tracing.Results
 	receipts  []*types.Receipt
 	state     *state.StateDB
 	block     *types.Block
@@ -154,17 +154,13 @@ type worker struct {
 	pendingLogsFeed event.Feed
 
 	// Subscriptions
-	mux              *event.TypeMux
-	txsCh            chan core.NewTxsEvent
-	txsSub           event.Subscription
-	chainHeadCh      chan core.ChainHeadEvent
-	chainHeadSub     event.Subscription
-	chainSideCh      chan core.ChainSideEvent
-	chainSideSub     event.Subscription
-	rollupCh         chan core.NewTxsEvent
-	rollupSub        event.Subscription
-	rollupSubOtherTx event.Subscription
-	rollupOtherTxCh  chan core.NewTxsEvent
+	mux          *event.TypeMux
+	txsCh        chan core.NewTxsEvent
+	txsSub       event.Subscription
+	chainSideCh  chan core.ChainSideEvent
+	chainSideSub event.Subscription
+	rollupCh     chan core.NewTxsEvent
+	rollupSub    event.Subscription
 
 	// Channels
 	newWorkCh          chan *newWorkReq
@@ -223,7 +219,6 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 		pendingTasks:       make(map[common.Hash]*task),
 		txsCh:              make(chan core.NewTxsEvent, txChanSize),
 		rollupCh:           make(chan core.NewTxsEvent, 1),
-		chainHeadCh:        make(chan core.ChainHeadEvent, chainHeadChanSize),
 		chainSideCh:        make(chan core.ChainSideEvent, chainSideChanSize),
 		newWorkCh:          make(chan *newWorkReq),
 		taskCh:             make(chan *task),
@@ -232,19 +227,13 @@ func newWorker(config *Config, chainConfig *params.ChainConfig, engine consensus
 		startCh:            make(chan struct{}, 1),
 		resubmitIntervalCh: make(chan time.Duration),
 		resubmitAdjustCh:   make(chan *intervalAdjust, resubmitAdjustChanSize),
-
-		rollupOtherTxCh: make(chan core.NewTxsEvent, 1),
 	}
 	// Subscribe NewTxsEvent for tx pool
 	worker.txsSub = eth.TxPool().SubscribeNewTxsEvent(worker.txsCh)
 	// channel directly to the miner
 	worker.rollupSub = eth.SyncService().SubscribeNewTxsEvent(worker.rollupCh)
 
-	// chanel directly to the miner for syncing from other
-	worker.rollupSubOtherTx = eth.SyncService().SubscribeNewOtherTxsEvent(worker.rollupOtherTxCh)
-
 	// Subscribe events for blockchain
-	worker.chainHeadSub = eth.BlockChain().SubscribeChainHeadEvent(worker.chainHeadCh)
 	worker.chainSideSub = eth.BlockChain().SubscribeChainSideEvent(worker.chainSideCh)
 
 	// Sanitize recommit interval if the user-specified one is too short.
@@ -386,17 +375,6 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 			commit(commitInterruptNewHead)
 			log.Info("Miner newWorkLoop startCh", "interrupt", commitInterruptNewHead)
 
-		// TODO check this should be removed
-		// Remove this code for the OVM implementation. It is responsible for
-		// cleaning up memory with the call to `clearPending`, so be sure to
-		// call that in the new hot code path
-		/*
-			case head := <-w.chainHeadCh:
-				clearPending(head.Block.NumberU64())
-				timestamp = time.Now().Unix()
-				commit(commitInterruptNewHead)
-		*/
-
 		case <-timer.C:
 			resubmit := w.chainConfig.Clique == nil || w.chainConfig.Clique.Period > 0
 			nextBN := w.chain.CurrentBlock().NumberU64() + 1
@@ -490,10 +468,8 @@ func (w *worker) newWorkLoop(recommit time.Duration) {
 // mainLoop is a standalone goroutine to regenerate the sealing task based on the received event.
 func (w *worker) mainLoop() {
 	defer w.txsSub.Unsubscribe()
-	defer w.chainHeadSub.Unsubscribe()
 	defer w.chainSideSub.Unsubscribe()
 	defer w.rollupSub.Unsubscribe()
-	defer w.rollupSubOtherTx.Unsubscribe()
 	for {
 		select {
 		case req := <-w.newWorkCh:
@@ -536,22 +512,6 @@ func (w *worker) mainLoop() {
 					})
 					w.commit(uncles, nil, start)
 				}
-			}
-		case ev := <-w.rollupOtherTxCh:
-			// Read chainHeadCh which pushed by p2p block inserted
-			if len(ev.Txs) == 0 {
-				log.Warn("No transaction sent to miner from syncservice rollupOtherTxCh")
-			}
-			if len(w.chainHeadCh) > 0 {
-				head := <-w.chainHeadCh
-				txs := head.Block.Transactions()
-				if len(txs) == 0 {
-					log.Warn("No transactions in block rollupOtherTxCh")
-					continue
-				}
-				txn := txs[0]
-				height := head.Block.Number().Uint64()
-				log.Debug("Miner got new head rollupOtherTxCh", "height", height, "block-hash", head.Block.Hash().Hex(), "tx-hash", txn.Hash().Hex())
 			}
 		// Read from the sync service and mine single txs
 		// as they come. Wait for the block to be mined before
@@ -640,8 +600,6 @@ func (w *worker) mainLoop() {
 			return
 		case <-w.txsSub.Err():
 			return
-		case <-w.chainHeadSub.Err():
-			return
 		case <-w.chainSideSub.Err():
 			return
 		}
@@ -686,10 +644,15 @@ func (w *worker) taskLoop() {
 				continue
 			}
 			w.pendingMu.Lock()
-			w.pendingTasks[w.engine.SealHash(task.block.Header())] = task
+			w.pendingTasks[sealHash] = task
 			w.pendingMu.Unlock()
 
 			if err := w.engine.Seal(w.chain, task.block, w.resultCh, stopCh); err != nil {
+				// A failed seal cannot produce a result. Release its state and
+				// trace now, even if the chain never advances to another height.
+				w.pendingMu.Lock()
+				delete(w.pendingTasks, sealHash)
+				w.pendingMu.Unlock()
 				w.handleErrInTask(err, true)
 				log.Error("Block sealing failed", "err", err)
 			}
@@ -753,7 +716,7 @@ func (w *worker) resultLoop() {
 				logs = append(logs, receipt.Logs...)
 			}
 			// Commit block and state to database.
-			_, err := w.chain.WriteBlockWithState(block, receipts, logs, task.state, true)
+			status, err := w.chain.WriteBlockWithTrace(block, receipts, logs, task.state, true, task.trace)
 			if err != nil {
 				w.handleErrInTask(err, true)
 				log.Error("Failed writing block to chain", "err", err)
@@ -761,26 +724,15 @@ func (w *worker) resultLoop() {
 				continue
 			}
 
-			// Move this from rollupCh select to make sure deSeqModel can read chainHeadCh too
-
-			// `chainHeadCh` is written to when a new block is added to the
-			// tip of the chain. Reading from the channel will block until
-			// the ethereum block is added to the chain downstream of `commitNewTx`.
-			// This will result in a deadlock if we call `commitNewTx` with
-			// a transaction that cannot be added to the chain, so this
-			// should be updated to a select statement that can also listen
-			// for errors.
-			log.Info("Miner waiting chainHeadCh")
-			head := <-w.chainHeadCh
-			txs := head.Block.Transactions()
-			if len(txs) == 0 {
-				log.Warn("No transactions in block")
+			// The synchronous write reports the fate of this exact seal. A
+			// ChainHeadEvent could belong to a different block imported over
+			// P2P, and an idle miner would block the feed by not draining it.
+			if status != core.CanonStatTy {
+				w.handleErrInTask(errors.New("sealed block did not become canonical"), true)
 				w.resultChMu.Unlock()
 				continue
 			}
-			txn := txs[0]
-			height := head.Block.Number().Uint64()
-			log.Info("Miner got new head", "height", height, "block-hash", head.Block.Hash().Hex(), "txn-hash", txn.Hash().Hex())
+			log.Info("Miner got new head", "height", block.NumberU64(), "block-hash", hash)
 
 			// Prevent memory leak by cleaning up pending tasks
 			// This is mostly copied from the `newWorkLoop`
@@ -819,6 +771,7 @@ func (w *worker) makeCurrent(parent *types.Block, header *types.Header) error {
 		return err
 	}
 	env := &environment{
+		trace:     w.chain.NewBlockTrace(),
 		signer:    types.NewEIP155Signer(w.chainConfig.ChainID),
 		state:     state,
 		ancestors: mapset.NewSet(),
@@ -907,7 +860,8 @@ func (w *worker) commitTransaction(tx *types.Transaction, coinbase common.Addres
 	snap := w.current.state.Snapshot()
 
 	start := time.Now()
-	receipt, err := core.ApplyTransaction(w.chainConfig, w.chain, &coinbase, w.current.gasPool, w.current.state, w.current.header, tx, &w.current.header.GasUsed, *w.chain.GetVMConfig())
+	cfg := w.chain.BlockVMConfig(w.current.trace)
+	receipt, err := core.ApplyTransaction(w.chainConfig, w.chain, &coinbase, w.current.gasPool, w.current.state, w.current.header, tx, &w.current.header.GasUsed, cfg)
 	if err != nil {
 		w.current.state.RevertToSnapshot(snap)
 		return nil, err
@@ -1376,7 +1330,7 @@ func (w *worker) commit(uncles []*types.Header, interval func(), start time.Time
 		// Writing to the taskCh will result in the block being added to the
 		// chain via the resultCh
 		select {
-		case w.taskCh <- &task{receipts: receipts, state: s, block: block, createdAt: time.Now()}:
+		case w.taskCh <- &task{trace: w.current.trace.Snapshot(), receipts: receipts, state: s, block: block, createdAt: time.Now()}:
 			w.unconfirmed.Shift(block.NumberU64() - 1)
 
 			feesWei := new(big.Int)

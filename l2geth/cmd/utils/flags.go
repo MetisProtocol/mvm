@@ -507,6 +507,14 @@ var (
 		Usage: "External signer (url or path to ipc file)",
 		Value: "",
 	}
+	VMTraceFlag = cli.StringFlag{
+		Name:  "vmtrace",
+		Usage: "Archive calls while executing blocks (callTracer)",
+	}
+	VMTraceJSONConfigFlag = cli.StringFlag{
+		Name:  "vmtrace.jsonconfig",
+		Usage: "Live tracer JSON with path, onlyTopCall, withLog, maxSize and queueSize (sizes in MiB)",
+	}
 	VMEnableDebugFlag = cli.BoolFlag{
 		Name:  "vmdebug",
 		Usage: "Record information useful for VM and contract debugging",
@@ -1791,6 +1799,20 @@ func SetEthConfig(ctx *cli.Context, stack *node.Node, cfg *eth.Config) {
 	}
 	if ctx.GlobalIsSet(DocRootFlag.Name) {
 		cfg.DocRoot = ctx.GlobalString(DocRootFlag.Name)
+	}
+	if ctx.GlobalIsSet(VMTraceFlag.Name) {
+		cfg.VMTrace = ctx.GlobalString(VMTraceFlag.Name)
+	}
+	if ctx.GlobalIsSet(VMTraceJSONConfigFlag.Name) {
+		cfg.VMTraceJsonConfig = ctx.GlobalString(VMTraceJSONConfigFlag.Name)
+	}
+	if cfg.VMTrace != "" || cfg.VMTraceJsonConfig != "" {
+		if cfg.SyncMode == downloader.LightSync {
+			Fatalf("Live tracing requires block execution and cannot run in light mode")
+		}
+		if cfg.SyncMode == downloader.FastSync {
+			log.Warn("Live tracing skips fast-sync blocks imported without execution")
+		}
 	}
 	if ctx.GlobalIsSet(VMEnableDebugFlag.Name) {
 		// TODO(fjl): force-enable this in --dev mode
