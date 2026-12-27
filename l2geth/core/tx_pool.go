@@ -521,13 +521,19 @@ func (pool *TxPool) local() map[common.Address]types.Transactions {
 	return txs
 }
 
-// ValidateTx add local argument to allow as local, such as gas oracle owner
+// ValidateTx checks a transaction against the current pool state without adding it.
 func (pool *TxPool) ValidateTx(tx *types.Transaction, local bool) error {
+	// Nonce and balance lookups populate StateDB caches, so even concurrent
+	// validations must hold the write lock.
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+
 	return pool.validateTx(tx, local)
 }
 
 // validateTx checks whether a transaction is valid according to the consensus
 // rules and adheres to some heuristic limits of the local node (price and size).
+// The caller must hold the pool write lock.
 func (pool *TxPool) validateTx(tx *types.Transaction, local bool) error {
 	// Reject transactions over defined size to prevent DOS attacks
 	if uint64(tx.Size()) > txMaxSize {

@@ -32,6 +32,7 @@ import (
 	"github.com/MetisProtocol/mvm/l2geth/core/types"
 	"github.com/MetisProtocol/mvm/l2geth/event"
 	"github.com/MetisProtocol/mvm/l2geth/params"
+	"github.com/MetisProtocol/mvm/l2geth/rollup/rcfg"
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
@@ -230,6 +231,47 @@ func TestStateChangeDuringTransactionPoolReset(t *testing.T) {
 	nonce = pool.Nonce(address)
 	if nonce != 2 {
 		t.Fatalf("Invalid nonce, want 2, got %d", nonce)
+	}
+}
+
+func TestValidateTxConcurrentStateAccess(t *testing.T) {
+	old := rcfg.UsingOVM
+	rcfg.UsingOVM = true
+	t.Cleanup(func() { rcfg.UsingOVM = old })
+
+	pool, key := setupTxPool()
+	defer pool.Stop()
+
+	// Reopen the state so nonce and OVM balance lookups populate the cache.
+	tx := transaction(1, 100000, key)
+	from := crypto.PubkeyToAddress(key.PublicKey)
+	pool.currentState.SetNonce(from, tx.Nonce())
+	pool.currentState.SetBalance(from, tx.Cost())
+	root, err := pool.currentState.Commit(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.currentState.Reset(root); err != nil {
+		t.Fatal(err)
+	}
+	<-pool.requestReset(nil, nil)
+
+	// Exercise both concurrent validations and the pool's own state lookups
+	// during admission and head reset. The race detector checks cache access.
+	results := make(chan error, 2)
+	go func() { results <- pool.ValidateTx(tx, false) }()
+	go func() { results <- pool.ValidateTx(tx, true) }()
+	if err := pool.addRemoteSync(tx); err != nil {
+		t.Error(err)
+	}
+	<-pool.requestReset(nil, nil)
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Error(err)
+		}
+	}
+	if pending, queued := pool.Stats(); pending != 1 || queued != 0 {
+		t.Fatalf("after reset have %d pending and %d queued, want 1 and 0", pending, queued)
 	}
 }
 
