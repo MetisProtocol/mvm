@@ -54,6 +54,26 @@ func (a *blockSignatureAdapter) GetTxSequencer(tx *types.Transaction, height uin
 	return a.expected, nil
 }
 
+func TestMainnetFeeEnforcement(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		chainID          *big.Int
+		configured, want bool
+	}{
+		{"mainnet/default", params.MetisMainnetChainID, false, true},
+		{"mainnet/enabled", params.MetisMainnetChainID, true, true},
+		{"sepolia/default", params.MetisSepoliaChainID, false, false},
+		{"sepolia/enabled", params.MetisSepoliaChainID, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := &params.ChainConfig{ChainID: tc.chainID}
+			if got := shouldEnforceFees(chain, tc.configured); got != tc.want {
+				t.Fatalf("enforceFees = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestVerifyBlockSequencer(t *testing.T) {
 	key, err := crypto.GenerateKey()
 	if err != nil {

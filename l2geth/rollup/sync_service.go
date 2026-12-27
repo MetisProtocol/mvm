@@ -106,11 +106,22 @@ type SyncService struct {
 	latestIndexMu       sync.RWMutex
 }
 
+// Keep the oracle exception in verifyFee, but never disable the zero-price check on mainnet.
+func shouldEnforceFees(chain *params.ChainConfig, configured bool) bool {
+	return chain.IsMetisMainnet() || configured
+}
+
 // NewSyncService returns an initialized sync service
 func NewSyncService(ctx context.Context, cfg Config, txpool *core.TxPool, bc *core.BlockChain, db ethdb.Database, syncQueueFromOthers chan *types.Block) (*SyncService, error) {
 	if bc == nil {
 		return nil, errors.New("Must pass BlockChain to SyncService")
 	}
+
+	chainID := bc.Config().ChainID
+	if chainID == nil {
+		return nil, errors.New("Must configure with chain id")
+	}
+	cfg.EnforceFees = shouldEnforceFees(bc.Config(), cfg.EnforceFees)
 
 	ctx, cancel := context.WithCancel(ctx)
 	_ = cancel // satisfy govet
@@ -134,11 +145,6 @@ func NewSyncService(ctx context.Context, cfg Config, txpool *core.TxPool, bc *co
 		timestampRefreshThreshold = time.Minute * 3
 	}
 
-	// Layer 2 chainid
-	chainID := bc.Config().ChainID
-	if chainID == nil {
-		return nil, errors.New("Must configure with chain id")
-	}
 	// Initialize the rollup client
 	client := NewClient(cfg.RollupClientHttp, chainID)
 	log.Info("Configured rollup client", "url", cfg.RollupClientHttp, "chain-id", chainID.Uint64(), "ctc-deploy-height", cfg.CanonicalTransactionChainDeployHeight)
