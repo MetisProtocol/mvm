@@ -2,6 +2,7 @@
 pragma solidity ^0.8.9;
 
 /* Library Imports */
+import { Lib_EnqueueGas } from "../../libraries/bridge/Lib_EnqueueGas.sol";
 import { AddressAliasHelper } from "../../standards/AddressAliasHelper.sol";
 import { Lib_AddressResolver } from "../../libraries/resolver/Lib_AddressResolver.sol";
 import { Lib_OVMCodec } from "../../libraries/codec/Lib_OVMCodec.sol";
@@ -446,6 +447,7 @@ contract L1CrossDomainMessenger is
         bytes memory _message,
         uint256 _gasLimit
     ) internal {
+        Lib_EnqueueGas.check(DEFAULT_CHAINID, _message.length, _gasLimit);
         ICanonicalTransactionChain(_canonicalTransactionChain).enqueue(
             Lib_PredeployAddresses.L2_CROSS_DOMAIN_MESSENGER,
             _gasLimit,
@@ -505,6 +507,7 @@ contract L1CrossDomainMessenger is
         bytes memory _message,
         uint256 _gasLimit
     ) internal {
+        Lib_EnqueueGas.check(_chainId, _message.length, _gasLimit);
         ICanonicalTransactionChain(_canonicalTransactionChain).enqueueByChainId(
             _chainId,
             Lib_PredeployAddresses.L2_CROSS_DOMAIN_MESSENGER,
