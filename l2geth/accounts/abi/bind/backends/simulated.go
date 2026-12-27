@@ -606,6 +606,10 @@ func (m callmsg) AccessList() types.AccessList { return m.CallMsg.AccessList }
 // These getters return OVM specific fields
 func (m callmsg) L1Timestamp() uint64 { return m.CallMsg.L1Timestamp + 10 }
 func (m callmsg) L1BlockNumber() *big.Int {
+	// Simulate the next block from height zero when the caller omits the L1 height.
+	if m.CallMsg.L1BlockNumber == nil {
+		return big.NewInt(1)
+	}
 	return new(big.Int).Add(m.CallMsg.L1BlockNumber, big.NewInt(1))
 }
 func (m callmsg) QueueOrigin() types.QueueOrigin { return m.CallMsg.QueueOrigin }

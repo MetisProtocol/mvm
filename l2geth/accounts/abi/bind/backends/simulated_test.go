@@ -34,6 +34,29 @@ import (
 	"github.com/ethereum/go-ethereum/crypto"
 )
 
+func TestCallMsgL1BlockNumber(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		height *big.Int
+		want   int64
+	}{
+		{"omitted", nil, 1},
+		{"genesis", big.NewInt(0), 1},
+		{"explicit", big.NewInt(42), 43},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msg := callmsg{ethereum.CallMsg{L1BlockNumber: tc.height}}
+			got := msg.L1BlockNumber()
+			if got == nil || got.Cmp(big.NewInt(tc.want)) != 0 {
+				t.Fatalf("L1BlockNumber() = %v, want %d", got, tc.want)
+			}
+			if tc.height != nil && tc.height.Cmp(big.NewInt(tc.want-1)) != 0 {
+				t.Fatalf("caller's L1 block number changed to %v", tc.height)
+			}
+		})
+	}
+}
+
 func TestSimulatedBackend(t *testing.T) {
 	var gasLimit uint64 = 8000029
 	key, _ := crypto.GenerateKey() // nolint: gosec
